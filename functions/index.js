@@ -8,7 +8,8 @@
  * ├─ setAccountDisabled : アカウントの無効化／再有効化（callable・管理者専用・監査ログ付き）
  * ├─ createSurveyorAccount : 調査員アカウントの新規作成（callable・管理者専用・自店ドメインのみ）
  * ├─ resetSurveyorPassword : 調査員アカウントのパスワード再発行・任意設定（callable・管理者専用）
- * └─ updateSurveyorName    : 氏名（displayNames.name）の変更（callable・管理者専用・他店チェックのみ）
+ * ├─ updateSurveyorName    : 氏名（displayNames.name）の変更（callable・管理者専用・他店チェックのみ）
+ * └─ setAdminDisabled      : 管理者アカウントの無効化／再有効化（callable・オーナー＝乾のみ・監査ログ付き）
  *
  * 【重要】この3つは必ず同じ codebase に置くこと。
  *   一部だけをローカルに置いた状態で `firebase deploy --only functions` を打つと、
@@ -439,7 +440,7 @@ exports.listAccounts = onCall(async (request) => {
   await assertAdminCaller(request);
 
   const db = admin.firestore();
-  const [users, dnSnap, adminsSnap] = await Promise.all([
+  const [users, dnSnap, adminsSnap, adminsDisabledSnap] = await Promise.all([
     (async () => {
       const all = [];
       let pageToken;
@@ -452,11 +453,13 @@ exports.listAccounts = onCall(async (request) => {
     })(),
     db.collection("displayNames").get(),
     db.collection("admins").get(),
+    db.collection("admins_disabled").get(),
   ]);
 
   const dnByEmail = new Map();
   dnSnap.forEach(d => dnByEmail.set(d.id, d.data()));
   const adminUids = new Set(adminsSnap.docs.map(d => d.id));
+  const disabledAdminUids = new Set(adminsDisabledSnap.docs.map(d => d.id));
 
   const rows = users.map(u => {
     const email = u.email || "";
@@ -468,6 +471,7 @@ exports.listAccounts = onCall(async (request) => {
       branch: branchFromDisplayName(dn, email),
       disabled: !!u.disabled,
       isAdmin: adminUids.has(u.uid),   // 画面側で操作ボタンを押せなくするため（判定の本体は setAccountDisabled）
+      adminDisabled: disabledAdminUids.has(u.uid),   // U-4：無効化で admins_disabled へ退避中の管理者
       lastSignInTime: u.metadata.lastSignInTime || null,
       creationTime: u.metadata.creationTime || null,
     };
@@ -519,7 +523,14 @@ async function assertOperableTarget(caller, uid, verb) {
   }
 
   // ガード2：管理者アカウントは不可（ロックアウト防止）
-  if ((await admin.firestore().doc(`admins/${uid}`).get()).exists) {
+  //   U-4：無効化中の管理者（admins_disabled に退避中）も管理者として扱う。
+  //   admins だけを見ると、退避中の元管理者を他の管理者が「再有効化」して調査員として復活させられてしまう。
+  const db = admin.firestore();
+  const [adminSnap, adminDisabledSnap] = await Promise.all([
+    db.doc(`admins/${uid}`).get(),
+    db.doc(`admins_disabled/${uid}`).get(),
+  ]);
+  if (adminSnap.exists || adminDisabledSnap.exists) {
     throw new HttpsError("failed-precondition", `管理者アカウントはこの画面から${verb}できません`);
   }
 
@@ -562,6 +573,85 @@ exports.setAccountDisabled = onCall(async (request) => {
 
   await admin.auth().updateUser(uid, { disabled });
   await writeAuditLog(disabled ? "disable" : "enable", { targetUid: uid, targetEmail, caller, branch: targetBranch });
+
+  return { ok: true, uid, disabled };
+});
+
+// ═══════════════════════════════════════════════════════════════
+// アカウント管理（U-4）: setAdminDisabled
+//
+//   管理者アカウントの無効化／再有効化。実行できるのはオーナー（乾）だけ。他の管理者は今までどおり不可。
+//     無効化   = admins/{uid} を admins_disabled/{uid} へ中身そのまま退避 → Auth を disabled にする
+//     再有効化 = admins_disabled/{uid} を admins/{uid} へ戻す → Auth を有効にする
+//   admins を先に動かす＝管理者権限（rules の isAdmin()・Functions の assertAdminCaller）はその場で外れる。
+//   Auth の操作に失敗したら doc の移動を巻き戻し、「権限だけ外れた／戻った」半端な状態を残さない。
+//   displayNames・ピン・グリッドには触れない（過去実績の担当者名を残すため）。
+//
+//   【権限境界】オーナー判定は uid で行う（メールは変えられるので使わない）。firestore.rules の isOwner() と同じ値。
+//   admins / admins_disabled はクライアントからは誰も書けない（rules で write: false。オーナーも同じ）。
+// ═══════════════════════════════════════════════════════════════
+const OWNER_UID = "ySkruRB47pYcyK9SPhU4OhmIM2r2";   // inui@housemarket.com（uid は秘密情報ではない）
+
+// from の doc を中身そのまま to へ移す（トランザクション）。from が無い／to が既にある場合は何もせず止める。
+async function moveAdminDoc(fromPath, toPath, missingMsg) {
+  const db = admin.firestore();
+  const from = db.doc(fromPath);
+  const to = db.doc(toPath);
+  await db.runTransaction(async (tx) => {
+    const [f, t] = await Promise.all([tx.get(from), tx.get(to)]);
+    if (!f.exists) throw new HttpsError("failed-precondition", missingMsg);
+    if (t.exists) throw new HttpsError("failed-precondition", `${toPath} が既にあります（状態が不整合です。手で確認してください）`);
+    tx.set(to, f.data());
+    tx.delete(from);
+  });
+}
+
+exports.setAdminDisabled = onCall(async (request) => {
+  assertNotProdAuthFromEmulator();
+  const caller = await assertAdminCaller(request);
+  if (caller.uid !== OWNER_UID) {
+    throw new HttpsError("permission-denied", "管理者アカウントの無効化／再有効化はオーナーのみ実行できます");
+  }
+
+  const uid = request.data && request.data.uid;
+  const disabled = request.data && request.data.disabled;
+  if (typeof uid !== "string" || !uid || typeof disabled !== "boolean") {
+    throw new HttpsError("invalid-argument", "uid(string) と disabled(boolean) が必要です");
+  }
+  if (uid === caller.uid) {
+    throw new HttpsError("failed-precondition", "自分のアカウントは操作できません");
+  }
+
+  // 対象の存在確認（not-found）。オーナーは全店扱いなので他店チェックは通る
+  const { targetEmail, targetBranch } = await resolveTargetInCallerBranch(caller, uid);
+
+  const live = `admins/${uid}`;
+  const parked = `admins_disabled/${uid}`;
+  const [fromPath, toPath, missingMsg] = disabled
+    ? [live, parked, "管理者ではないか、既に無効化されています"]
+    : [parked, live, "無効化中の管理者ではありません（退避された管理者情報がありません）"];
+
+  await moveAdminDoc(fromPath, toPath, missingMsg);
+  try {
+    await admin.auth().updateUser(uid, { disabled });
+  } catch (e) {
+    console.error("setAdminDisabled: auth update failed, rolling back", { uid, disabled, message: e.message });
+    try {
+      await moveAdminDoc(toPath, fromPath, "巻き戻し元がありません");
+    } catch (e2) {
+      console.error("setAdminDisabled: ROLLBACK FAILED", { uid, disabled, message: e2.message });
+      throw new HttpsError("internal", "ログイン状態の変更に失敗し、管理者情報の巻き戻しにも失敗しました。至急確認が必要です");
+    }
+    throw new HttpsError("internal", "ログイン状態の変更に失敗しました（管理者情報は元に戻しました）");
+  }
+  if (disabled) {
+    // 他端末のセッションも切る。disabled で更新はもう通らないので、失敗しても致命ではない（ログだけ残す）
+    try { await admin.auth().revokeRefreshTokens(uid); }
+    catch (e) { console.error("setAdminDisabled: revokeRefreshTokens failed", { uid, message: e.message }); }
+  }
+
+  await writeAuditLog(disabled ? "admin_disable" : "admin_enable",
+    { targetUid: uid, targetEmail, caller, branch: targetBranch });
 
   return { ok: true, uid, disabled };
 });

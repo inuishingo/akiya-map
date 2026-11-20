@@ -33,8 +33,23 @@ service cloud.firestore {
       allow read, write: if isSignedIn();
     }
 
+    // オーナー（乾 = inui@housemarket.com）。uid で判定する（メールは変えられるので使わない）。
+    //   Functions の OWNER_UID と同じ値。uid は秘密情報ではない。
+    function isOwner() {
+      return isSignedIn() && request.auth.uid == 'ySkruRB47pYcyK9SPhU4OhmIM2r2';
+    }
+
+    // admins / admins_disabled の書き込みはクライアントからは誰も不可（オーナーも同じ）。
+    //   管理者の無効化／再有効化（U-4）は Functions setAdminDisabled が Admin SDK で行う（オーナー判定は Functions 側）。
     match /admins/{uid} {
       allow read: if isSignedIn();
+      allow write: if false;
+    }
+
+    // 無効化中の管理者（U-4）。admins/{uid} の中身をそのまま退避したもの。再有効化で admins へ戻す。
+    //   ここに居る uid は isAdmin() に当たらない＝管理者権限は無い。閲覧はオーナーのみ。
+    match /admins_disabled/{uid} {
+      allow read: if isOwner();
       allow write: if false;
     }
 

@@ -4354,6 +4354,10 @@
     let acctBusyAction = null;  // 実行中の操作（"toggle" | "reset" | "create" | "name"）。「実行中…」をどのボタンに出すかに使う
     let acctPwShown = null;     // 発行結果パネルに表示中の { email, password }。閉じたら捨てる（どこにも保存しない）
     const callUpdateSurveyorName = httpsCallable(functions, "updateSurveyorName");
+    // U-4：管理者アカウントの無効化／再有効化（オーナー＝乾のみ）。
+    //   ここの uid はボタンの出し分けだけに使う。判定の本体は Functions setAdminDisabled（OWNER_UID）と rules の isOwner()。
+    const callSetAdminDisabled = httpsCallable(functions, "setAdminDisabled");
+    const ACCT_OWNER_UID = "ySkruRB47pYcyK9SPhU4OhmIM2r2";
     let acctEditingUid = null;  // U-3：氏名をインライン編集中の行の uid（同時に1行だけ）
     let acctNameDraft = "";     // 編集中の氏名（一覧を描き直しても入力途中の値を失わないよう保持）
     let acctPwFormUid = null;   // U-3：パスワード再発行フォームを開いている対象の uid
@@ -4379,11 +4383,21 @@
       const me = auth.currentUser;
       if (!me) return { ok: false, why: "", tip: "ログインが必要です" };
       if (r.uid === me.uid) return { ok: false, why: "自分", tip: "自分のアカウントは操作できません" };
-      if (r.isAdmin) return { ok: false, why: "管理者", tip: "管理者アカウントはこの画面から操作できません" };
+      // 無効化中の管理者（adminDisabled）も管理者として扱う（Functions のガード2と同じ）
+      if (r.isAdmin || r.adminDisabled) return { ok: false, why: "管理者", tip: "管理者アカウントはこの画面から操作できません" };
       if (!acctIsAllStore(me.email) && r.branch !== acctMyBranch()) {
         return { ok: false, why: "他店", tip: "他店のアカウント" };
       }
       return { ok: true, why: "", tip: "" };
+    }
+    // 無効化／再有効化ボタンの押せる条件。管理者の行だけは「オーナーかつ自分以外」なら押せる（U-4）。
+    //   PW再発行は管理者の行では今までどおり押せない（acctOperable のまま）。
+    function acctToggleOperable(r) {
+      const me = auth.currentUser;
+      if (me && (r.isAdmin || r.adminDisabled) && me.uid === ACCT_OWNER_UID && r.uid !== me.uid) {
+        return { ok: true, why: "", tip: "", admin: true };
+      }
+      return acctOperable(r);
     }
     // 呼び出し元が作成できるドメイン。全店扱いは全ドメイン、それ以外は自店のドメインだけ。
     function acctCreatableDomains() {
@@ -4426,12 +4440,17 @@
       meta.textContent = `全${acctRows.length}件（無効 ${offCount}件）｜あなたの操作範囲：`
         + (acctIsAllStore(auth.currentUser && auth.currentUser.email) ? "全店" : `${acctMyBranch()}店のみ`);
       body.innerHTML = acctRows.map(r => {
-        const op = acctOperable(r);
+        const op = acctOperable(r);          // PW再発行
+        const top = acctToggleOperable(r);   // 無効化／再有効化（オーナーは管理者の行も押せる）
         const busy = acctBusyUid !== null;
         const dis = op.ok && !busy ? "" : "disabled";
         const tip = escAttr(op.tip);
+        const tdis = top.ok && !busy ? "" : "disabled";
+        const ttip = escAttr(top.tip);
         const running = action => acctBusyUid === r.uid && acctBusyAction === action;
-        const label = running("toggle") ? "実行中…" : (r.disabled ? "再有効化" : "無効化");
+        // 管理者の行は退避中（adminDisabled）かどうかで向きを決める（toggleAccountDisabled と同じ）
+        const off = top.admin ? !!r.adminDisabled : r.disabled;
+        const label = running("toggle") ? "実行中…" : (off ? "再有効化" : "無効化");
         // 自分の行だけ「PW再発行」の代わりに「PW変更」（本人が再認証して変更。Functions は使わない）
         const isMe = !!auth.currentUser && r.uid === auth.currentUser.uid;
         // PW再発行の押せる条件は無効化ボタンと同一（Functions のガードも同じ3つ）
@@ -4440,9 +4459,9 @@
             + ` onclick="openAcctSelfPwForm()">${running("selfpw") ? "実行中…" : "PW変更"}</button>`
           : `<span title="${tip}"><button class="acct-op reset" data-uid="${escAttr(r.uid)}" title="${tip}"`
             + ` ${dis} onclick="resetAccountPassword(this.dataset.uid)">${running("reset") ? "実行中…" : "PW再発行"}</button></span>`;
-        const btn = `<span title="${tip}"><button class="acct-op ${r.disabled ? "enable" : "disable"}"`
-          + ` data-uid="${escAttr(r.uid)}" title="${tip}"`
-          + ` ${dis} onclick="toggleAccountDisabled(this.dataset.uid)">${label}</button></span>`
+        const btn = `<span title="${ttip}"><button class="acct-op ${off ? "enable" : "disable"}"`
+          + ` data-uid="${escAttr(r.uid)}" title="${ttip}"`
+          + ` ${tdis} onclick="toggleAccountDisabled(this.dataset.uid)">${label}</button></span>`
           + pwBtn
           + (op.why ? `<span class="acct-why">${escAttr(op.why)}</span>` : "");
         return `<tr class="${r.disabled ? "acct-disabled" : ""}">`
@@ -4462,7 +4481,7 @@
     // displayNames が無いアカウント（氏名未登録）は Functions が not-found を返すので ✏️ を出さない。
     function acctNameCell(r, busy) {
       const me = auth.currentUser;
-      const adminBadge = r.isAdmin ? `<span class="acct-badge adm">管理者</span>` : "";
+      const adminBadge = (r.isAdmin || r.adminDisabled) ? `<span class="acct-badge adm">管理者</span>` : "";
       if (acctBusyUid === r.uid && acctBusyAction === "name") {
         return `<span class="acct-saving">保存中…</span>${adminBadge}`;
       }
@@ -4581,22 +4600,28 @@
       if (!isAdminUser || acctBusyUid || acctLoading) return;
       const r = acctRows.find(x => x.uid === uid);
       if (!r) return;
-      const op = acctOperable(r);
+      const op = acctToggleOperable(r);
       if (!op.ok) { showToast(op.tip, "warn"); return; }
-      const next = !r.disabled;
+      // 管理者の行は「退避中かどうか」で向きを決める（Auth の disabled ではなく admins / admins_disabled が正）
+      const next = op.admin ? !r.adminDisabled : !r.disabled;
       const who = `${r.displayName || "（氏名未登録）"}（${r.email}）`;
-      const msg = next
-        ? `${who}を無効化します。\nログインできなくなりますが、過去のピン・グリッド・担当者名はそのまま残ります。\n再有効化はこの画面からいつでもできます。`
-        : `${who}を再有効化します。\n再びログインできるようになります。無効化はこの画面からいつでもできます。`;
+      const msg = op.admin
+        ? (next
+          ? `【管理者アカウント】\n${who}\nを無効化します。\n\n・ログインできなくなり、管理画面にも入れなくなります（他の端末のログインも切れます）\n・管理者権限は外れます（退避し、再有効化で元に戻ります）\n・過去のピン・グリッド・担当者名はそのまま残ります`
+          : `【管理者アカウント】\n${who}\nを再有効化します。\n\n・再びログインできるようになります\n・管理者権限も元に戻ります`)
+        : (next
+          ? `${who}を無効化します。\nログインできなくなりますが、過去のピン・グリッド・担当者名はそのまま残ります。\n再有効化はこの画面からいつでもできます。`
+          : `${who}を再有効化します。\n再びログインできるようになります。無効化はこの画面からいつでもできます。`);
       if (!confirm(msg)) return;
 
       acctBusyUid = uid;
       renderAccountTable();
+      const fnName = op.admin ? "setAdminDisabled" : "setAccountDisabled";
       try {
-        const res = await callSetAccountDisabled({ uid, disabled: next });
+        const res = await (op.admin ? callSetAdminDisabled : callSetAccountDisabled)({ uid, disabled: next });
         showToast(`${r.displayName || r.email} を${res.data.disabled ? "無効化" : "再有効化"}しました`);
       } catch (e) {
-        console.error("setAccountDisabled", e);
+        console.error(fnName, e);
         showToast("操作に失敗しました（" + e.message + "）", "error");
       } finally {
         acctBusyUid = null;
@@ -5899,7 +5924,7 @@
         <button class="round-exec" id="acctSelfPwExecBtn" onclick="submitAcctSelfPw()">変更する</button>
       </div>
     </div>
-    <div class="acct-note">無効化するとログインできなくなります。過去のピン・グリッド・担当者名は残ります。アカウントの削除はこの画面では扱いません。<br>管理者アカウントの無効化・パスワード再発行はこの画面では行いません（スクリプト対応）。自分のパスワードは「PW変更」から変更できます。</div>
+    <div class="acct-note">無効化するとログインできなくなります。過去のピン・グリッド・担当者名は残ります。アカウントの削除はこの画面では扱いません。<br>管理者アカウントのパスワード再発行はこの画面では行いません（スクリプト対応）。管理者アカウントの無効化／再有効化はオーナーのみ行えます。自分のパスワードは「PW変更」から変更できます。</div>
     <div class="acct-table-wrap">
       <table class="acct-table">
         <thead><tr><th>氏名</th><th>メール</th><th>拠点</th><th>状態</th><th>最終ログイン</th><th>操作</th></tr></thead>
