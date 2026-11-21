@@ -1,11 +1,16 @@
 const { createHash, createHmac, sign, timingSafeEqual } = require("node:crypto");
 
-const heading = "【HM名古屋 空家調査員】\nLINEに新着メッセージが届きました。";
 const chatLink = "\n\nhttps://chat.line.biz/account/@276cygpi";
 const bodyHeading = "\n\n■ メッセージ本文\n";
-const bodyLimit = 2000 - heading.length - bodyHeading.length - chatLink.length;
+let lineAccessToken;
+let lineTokenValidUntil = 0;
 
-function formatNotifications(message) {
+function formatNotifications(message, senderName) {
+  const arrival = senderName
+    ? senderName + "さんから新着メッセージが届きました。"
+    : "LINEに新着メッセージが届きました。";
+  const heading = "【HM名古屋 空家調査員】\n" + arrival;
+  const bodyLimit = 2000 - heading.length - bodyHeading.length - chatLink.length;
   if (message?.type !== "text" || typeof message.text !== "string" || !message.text.length) {
     return [heading + chatLink];
   }
@@ -21,6 +26,42 @@ function formatNotifications(message) {
   }
   notifications.push(heading + bodyHeading + part + chatLink);
   return notifications;
+}
+
+async function getLineSenderName(userId, channelSecret) {
+  if (typeof userId !== "string" || !/^U[0-9a-f]{32}$/i.test(userId)) return "";
+  const signal = AbortSignal.timeout(4500);
+  try {
+    if (Date.now() >= lineTokenValidUntil) {
+      const tokenResponse = await fetch("https://api.line.me/oauth2/v3/token", {
+        method: "POST",
+        signal,
+        body: new URLSearchParams({
+          grant_type: "client_credentials",
+          client_id: "2012732884",
+          client_secret: channelSecret,
+        }),
+      });
+      if (!tokenResponse.ok) throw new Error("LINE_TOKEN");
+      const { access_token, expires_in } = await tokenResponse.json();
+      if (typeof access_token !== "string" || !access_token) throw new Error("LINE_TOKEN");
+      lineAccessToken = access_token;
+      lineTokenValidUntil = Date.now() + (Number.isFinite(expires_in) ? Math.max(0, expires_in - 60) * 1000 : 0);
+    }
+
+    const response = await fetch("https://api.line.me/v2/bot/profile/" + userId, {
+      headers: { Authorization: "Bearer " + lineAccessToken },
+      signal,
+    });
+    if (response.status === 404) return "";
+    if (!response.ok) throw new Error("LINE_PROFILE");
+    const { displayName } = await response.json();
+    if (typeof displayName !== "string") return "";
+    return Array.from(displayName.replace(/\s+/gu, " ").trim()).slice(0, 100).join("");
+  } catch {
+    console.warn("LINE_CHAT_DM_SENDER_NAME_UNAVAILABLE");
+    return "";
+  }
 }
 
 async function openWorksChannel(config) {
@@ -62,7 +103,8 @@ function createLineChatDmHandler({ getLineSecret, getWorksConfig, store, connect
     if (!Buffer.isBuffer(req.rawBody) || !/^[A-Za-z0-9+/]{43}=$/.test(signature || "")) {
       return res.sendStatus(401);
     }
-    const expected = createHmac("sha256", getLineSecret()).update(req.rawBody).digest();
+    const lineSecret = getLineSecret();
+    const expected = createHmac("sha256", lineSecret).update(req.rawBody).digest();
     if (!timingSafeEqual(expected, Buffer.from(signature, "base64"))) return res.sendStatus(401);
 
     const events = req.body?.events;
@@ -86,8 +128,8 @@ function createLineChatDmHandler({ getLineSecret, getWorksConfig, store, connect
 
         let status = "uncertain";
         try {
-          status = "sent";
-          for (const notification of formatNotifications(event.message)) {
+          const senderName = await getLineSenderName(event.source.userId, lineSecret);
+          for (const notification of formatNotifications(event.message, senderName)) {
             status = "uncertain";
             const result = await send(notification);
             if (!result.ok) {
