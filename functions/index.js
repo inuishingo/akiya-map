@@ -37,6 +37,19 @@ const REINFOLIB_KEY = defineSecret("REINFOLIB_KEY");
 
 admin.initializeApp();
 
+const { createLineChatDmHandler } = require("./line-chat-dm");
+const LINE_CHAT_DM_SECRET = defineSecret("LINE_CHAT_DM_SECRET");
+const LINE_CHAT_DM_WORKS = defineSecret("LINE_CHAT_DM_WORKS");
+
+exports.lineChatDm = onRequest(
+  { invoker: "public", secrets: [LINE_CHAT_DM_SECRET, LINE_CHAT_DM_WORKS] },
+  createLineChatDmHandler({
+    getLineSecret: () => LINE_CHAT_DM_SECRET.value(),
+    getWorksConfig: () => JSON.parse(LINE_CHAT_DM_WORKS.value()),
+    store: admin.firestore().collection("lineChatDmDelivery"),
+  })
+);
+
 // ═══════════════════════════════════════════════════════════════
 // zenrin : ZENRIN Web API プロキシ
 //
