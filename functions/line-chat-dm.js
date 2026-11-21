@@ -1,6 +1,27 @@
 const { createHash, createHmac, sign, timingSafeEqual } = require("node:crypto");
 
-const message = "【HM名古屋 空家調査員】\nLINEに新着メッセージが届きました。\nhttps://chat.line.biz/account/@276cygpi";
+const heading = "【HM名古屋 空家調査員】\nLINEに新着メッセージが届きました。";
+const chatLink = "\n\nhttps://chat.line.biz/account/@276cygpi";
+const bodyHeading = "\n\n■ メッセージ本文\n";
+const bodyLimit = 2000 - heading.length - bodyHeading.length - chatLink.length;
+
+function formatNotifications(message) {
+  if (message?.type !== "text" || typeof message.text !== "string" || !message.text.length) {
+    return [heading + chatLink];
+  }
+
+  const notifications = [];
+  let part = "";
+  for (const character of message.text) {
+    if (part.length + character.length > bodyLimit) {
+      notifications.push(heading + bodyHeading + part + chatLink);
+      part = "";
+    }
+    part += character;
+  }
+  notifications.push(heading + bodyHeading + part + chatLink);
+  return notifications;
+}
 
 async function openWorksChannel(config) {
   const now = Math.floor(Date.now() / 1000);
@@ -26,7 +47,7 @@ async function openWorksChannel(config) {
   const headers = { Authorization: "Bearer " + token };
   const channel = await fetch(url, { headers, signal: AbortSignal.timeout(8000) });
   if (!channel.ok || (await channel.json()).title !== "DM") throw new Error("WORKS_DESTINATION");
-  return () => fetch(url + "/messages", {
+  return (message) => fetch(url + "/messages", {
     method: "POST",
     headers: { ...headers, "Content-Type": "application/json" },
     signal: AbortSignal.timeout(8000),
@@ -65,9 +86,16 @@ function createLineChatDmHandler({ getLineSecret, getWorksConfig, store, connect
 
         let status = "uncertain";
         try {
-          const result = await send();
-          if (result.ok) status = "sent";
-          else if (result.status < 500) status = "rejected";
+          status = "sent";
+          for (const notification of formatNotifications(event.message)) {
+            status = "uncertain";
+            const result = await send(notification);
+            if (!result.ok) {
+              if (result.status < 500) status = "rejected";
+              break;
+            }
+            status = "sent";
+          }
         } finally {
           await entry.update({ status });
           if (status !== "sent") console.error("LINE_CHAT_DM_DELIVERY_" + status.toUpperCase());
