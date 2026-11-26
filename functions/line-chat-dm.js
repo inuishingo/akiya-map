@@ -87,7 +87,7 @@ async function openWorksChannel(config) {
   const url = "https://www.worksapis.com/v1.0/bots/12114404/channels/" + encodeURIComponent(config.channelId);
   const headers = { Authorization: "Bearer " + token };
   const channel = await fetch(url, { headers, signal: AbortSignal.timeout(8000) });
-  if (!channel.ok || (await channel.json()).title !== "DM") throw new Error("WORKS_DESTINATION");
+  if (!channel.ok || (await channel.json()).title !== "空家調査員") throw new Error("WORKS_DESTINATION");
   return (message) => fetch(url + "/messages", {
     method: "POST",
     headers: { ...headers, "Content-Type": "application/json" },
