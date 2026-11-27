@@ -19,7 +19,9 @@
  *
  * 【APIキー】コードに直書きしないこと。このリポジトリは Public。
  *   Secret Manager に置き、defineSecret 経由で読む。
- *     firebase functions:secrets:set ZENRIN_KEY
+ *     firebase functions:secrets:set ZENRIN_KEY           （ZENRIN 検証）
+ *     firebase functions:secrets:set ZENRIN_PROD_KEY      （ZENRIN 本番 Web用・必須）
+ *     firebase functions:secrets:set ZENRIN_PROD_JS_KEY   （ZENRIN 本番 JS用・任意。登録したら ZENRIN_PROD_JS_KEY_SET=true）
  *     firebase functions:secrets:set REINFOLIB_KEY
  */
 
@@ -32,8 +34,73 @@ const { FieldValue } = require("firebase-admin/firestore");
 
 setGlobalOptions({ maxInstances: 10, region: "asia-northeast1" });
 
-const ZENRIN_KEY = defineSecret("ZENRIN_KEY");
+// ═══════════════════════════════════════════════════════════════
+// ZENRIN 接続先（検証／本番）の切替：この設定ブロックだけを変えて deploy する
+//
+//   ZENRIN_ENV = "test" … 検証環境（test-web / test-js）。キーは Secret ZENRIN_KEY
+//   ZENRIN_ENV = "prod" … 本番環境（web / js）。キーは Secret ZENRIN_PROD_KEY（Web用・必須）
+//   ZENRIN_PROD_JS_KEY_SET = true … JS用キーを別に Secret ZENRIN_PROD_JS_KEY へ登録した時だけ true。
+//                                   false なら JS ローダーにも ZENRIN_PROD_KEY を使う。
+//
+//   ※ Secret は「登録済みのものだけ」を関数に紐付ける（未登録の Secret を紐付けると deploy が失敗するため）。
+//     test の間は ZENRIN_PROD_KEY が未登録でも deploy できる。
+//   ※ HTML 側には ZENRIN のホストもキーも書かない。地図ローダーの URL は zenrin?type=config で
+//     ログイン後にだけ受け取る（JS用キーのみ。Web用キーは絶対にブラウザへ返さない）。
+// ═══════════════════════════════════════════════════════════════
+const ZENRIN_ENV = "test";
+const ZENRIN_PROD_JS_KEY_SET = false;
+const ZENRIN_HOSTS = {
+  test: { web: "https://test-web.zmaps-api.com", js: "https://test-js.zmaps-api.com" },
+  prod: { web: "https://web.zmaps-api.com",      js: "https://js.zmaps-api.com" },
+};
+// 住宅地図デザインのマップタイプID（本番で使用可能な一覧に含まれることを確認済み）
+const ZENRIN_MAP_TYPE = "Ai3Y2Jwp";
+// Web API の Referer 認証で名乗るオリジン（ZENRIN 側に常時登録しているもの）
+const ZENRIN_REFERER = "https://inuishingo.github.io/";
+
+const ZENRIN_KEY = defineSecret("ZENRIN_KEY");                  // 検証
+const ZENRIN_PROD_KEY = defineSecret("ZENRIN_PROD_KEY");        // 本番 Web用（必須）
+const ZENRIN_PROD_JS_KEY = defineSecret("ZENRIN_PROD_JS_KEY");  // 本番 JS用（任意）
 const REINFOLIB_KEY = defineSecret("REINFOLIB_KEY");
+
+const ZENRIN_IS_PROD = ZENRIN_ENV === "prod";
+if (!ZENRIN_IS_PROD && ZENRIN_ENV !== "test") {
+  throw new Error(`ZENRIN_ENV は "test" か "prod" を指定してください（現在: ${ZENRIN_ENV}）`);
+}
+const ZENRIN_WEB_BASE = ZENRIN_HOSTS[ZENRIN_ENV].web;
+const ZENRIN_JS_BASE = ZENRIN_HOSTS[ZENRIN_ENV].js;
+// 関数に紐付ける Secret（環境ごとに必要なものだけ）
+const ZENRIN_SECRETS = ZENRIN_IS_PROD
+  ? (ZENRIN_PROD_JS_KEY_SET ? [ZENRIN_PROD_KEY, ZENRIN_PROD_JS_KEY] : [ZENRIN_PROD_KEY])
+  : [ZENRIN_KEY];
+// Web API 用キー（サーバ内でのみ使う。レスポンスに含めないこと）
+function zenrinWebKey() {
+  return (ZENRIN_IS_PROD ? ZENRIN_PROD_KEY : ZENRIN_KEY).value();
+}
+// JS API 用キー（type=config でブラウザへ渡してよいのはこれだけ）
+function zenrinJsKey() {
+  if (!ZENRIN_IS_PROD) return ZENRIN_KEY.value();
+  return ZENRIN_PROD_JS_KEY_SET ? ZENRIN_PROD_JS_KEY.value() : ZENRIN_PROD_KEY.value();
+}
+function zenrinHeaders() {
+  return { "x-api-key": zenrinWebKey(), "Authorization": "referer", "Referer": ZENRIN_REFERER };
+}
+
+// Firebase ID トークンの検証。失敗したら 401 を返して false（呼び出し側は即 return し、上流へは投げない）。
+async function requireFirebaseUser(req, res) {
+  const m = (req.headers.authorization || "").match(/^Bearer\s+(.+)$/i);
+  if (!m) {
+    res.status(401).json({ error: "unauthenticated" });
+    return false;
+  }
+  try {
+    await admin.auth().verifyIdToken(m[1]);
+    return true;
+  } catch (e) {
+    res.status(401).json({ error: "invalid_token" });
+    return false;
+  }
+}
 
 admin.initializeApp();
 
@@ -57,13 +124,73 @@ exports.lineChatDm = onRequest(
 //   GET ?type=bm&lat=..&lon=..          地番検索（親番・枝番・distance）
 //   GET ?type=chiban&address=..         ジオコード（住所→座標）
 //   GET ?type=bmword&word=..            地番の文字入力検索（地番→座標）。admin.html の地番モード用
+//   GET ?type=addr&word=..              住所の文字入力検索（住所→座標）。admin.html の geocodeAddress 用
+//   GET ?type=bluemap&bbox=..&w=..&h=.. 地番図（ブルーマップ WMS）の重畳画像 PNG。admin.html の地番レイヤ用
+//   GET ?type=config                    地図ローダーURL（JS用キー入り）とマップタイプID
 //
-//   ※ 2026-07-14 の復旧時点で、挙動は復元前と完全に同一。
-//      変更点は APIキーを直書き → Secret に移しただけ。
+//   全 type で Firebase ID トークン（Authorization: Bearer）必須。無い／無効なら 401 で、ZENRIN へは投げない。
+//   接続先とキーは先頭の「ZENRIN 接続先」設定ブロックで決まる。
 // ═══════════════════════════════════════════════════════════════
-exports.zenrin = onRequest({ cors: true, secrets: [ZENRIN_KEY] }, async (req, res) => {
+const BLUEMAP_LAYERS = "lp1,ll1,lc1,lw1";
+
+exports.zenrin = onRequest({ cors: true, secrets: ZENRIN_SECRETS }, async (req, res) => {
+  // ログイン確認が先。ここを通らない限り ZENRIN へは一切リクエストしない。
+  if (!(await requireFirebaseUser(req, res))) return;
+
   const { type, lat, lon, address, word } = req.query;
-  const BASE = "https://test-web.zmaps-api.com";
+  const BASE = ZENRIN_WEB_BASE;
+
+  // ---- config：地図ローダーURL（JS用キーのみ。Web用キーは返さない）----
+  if (type === "config") {
+    res.set("Cache-Control", "no-store");
+    res.status(200).json({
+      env: ZENRIN_ENV,
+      loaderUrl: `${ZENRIN_JS_BASE}/zma_loader.js?key=${encodeURIComponent(zenrinJsKey())}&auth=referer`,
+      mapType: ZENRIN_MAP_TYPE,
+    });
+    return;
+  }
+
+  // ---- bluemap：地番図 WMS の GetMap を中継（画像をそのまま返す）----
+  if (type === "bluemap") {
+    const bbox = String(req.query.bbox || "").split(",").map(Number);
+    const w = Number(req.query.w), h = Number(req.query.h);
+    if (bbox.length !== 4 || !bbox.every(Number.isFinite)
+        || !Number.isInteger(w) || !Number.isInteger(h) || w < 1 || h < 1 || w > 4096 || h > 4096) {
+      res.status(400).json({ error: "bbox(4値) と w/h(1〜4096の整数) を指定してください" });
+      return;
+    }
+    const params = new URLSearchParams({
+      VERSION: "1.3.0", REQUEST: "GetMap", LAYERS: BLUEMAP_LAYERS, CRS: "EPSG:3857",
+      BBOX: bbox.join(","), WIDTH: String(w), HEIGHT: String(h), FORMAT: "image/png",
+    });
+    try {
+      const response = await fetch(`${BASE}/map/wms/bluemap`, {
+        method: "POST",
+        headers: { ...zenrinHeaders(), "Content-Type": "application/x-www-form-urlencoded" },
+        body: params,
+      });
+      const ct = response.headers.get("content-type") || "";
+      if (!response.ok || ct.indexOf("image") === -1) {
+        // zenrin 本体と同じ方針：上流ステータスは握り潰さず、本文は JSON で返す
+        const text = await response.text().catch(() => "");
+        console.error("zenrin bluemap upstream error", { status: response.status, ct, body: text.slice(0, 300) });
+        res.status(response.ok ? 502 : response.status).json({
+          error: "upstream_error", _upstreamStatus: response.status, _body: text.slice(0, 300),
+        });
+        return;
+      }
+      const buf = Buffer.from(await response.arrayBuffer());
+      res.set("Content-Type", ct);
+      // 同じ範囲の再表示を速くする（目安1日）。ログイン必須の中身なので共有キャッシュには載せない。
+      res.set("Cache-Control", "private, max-age=86400");
+      res.status(200).send(buf);
+    } catch (e) {
+      console.error("zenrin bluemap fetch failed", { message: e.message });
+      res.status(500).json({ error: e.message });
+    }
+    return;
+  }
 
   let url = "";
   if (type === "reverse") {
@@ -83,6 +210,15 @@ exports.zenrin = onRequest({ cors: true, secrets: [ZENRIN_KEY] }, async (req, re
       return;
     }
     url = `${BASE}/search/bm_address?word=${encodeURIComponent(w)}&datum=JGD&limit=0,20&address_level=TBN,EBN`;
+  } else if (type === "addr") {
+    // 住所→座標（旧: admin.html がブラウザから /search/address?word= を直叩きしていたもの）。
+    // datum 等は従来どおり指定しない（返る position=[lon,lat] の扱いを変えないため）。
+    const w = String(word || "").trim();
+    if (!w || w.length > 200) {
+      res.status(400).json({ error: "word は1〜200文字で指定してください" });
+      return;
+    }
+    url = `${BASE}/search/address?word=${encodeURIComponent(w)}`;
   } else {
     res.status(400).json({ error: "typeパラメータが必要です" });
     return;
@@ -91,9 +227,7 @@ exports.zenrin = onRequest({ cors: true, secrets: [ZENRIN_KEY] }, async (req, re
   try {
     const response = await fetch(url, {
       headers: {
-        "x-api-key": ZENRIN_KEY.value(),
-        "Authorization": "referer",
-        "Referer": "https://inuishingo.github.io/",
+        ...zenrinHeaders(),
       },
     });
     // 【重要】上流のステータスを握り潰さないこと。
@@ -164,7 +298,7 @@ exports.zenrin = onRequest({ cors: true, secrets: [ZENRIN_KEY] }, async (req, re
 //     待たされるのは管理者が押した取込操作のときだけなので、長くても現場（index.html）には影響しない。
 // ═══════════════════════════════════════════════════════════════
 exports.areaPolygon = onRequest(
-  { cors: true, secrets: [ZENRIN_KEY], timeoutSeconds: 300, memory: "512MiB" },
+  { cors: true, secrets: ZENRIN_SECRETS, timeoutSeconds: 300, memory: "512MiB" },
   async (req, res) => {
     const cityCode = String(req.query.cityCode || "");
     const countOnly = req.query.count === "1";
@@ -181,7 +315,7 @@ exports.areaPolygon = onRequest(
       return;
     }
 
-    const BASE = "https://test-web.zmaps-api.com";
+    const BASE = ZENRIN_WEB_BASE;
     const url = `${BASE}/search/address`
       + `?address_code=${cityCode}&code_match_type=2`
       + `&address_level=${level}`                             // OAZ=大字 / SHK=市区町村そのもの（AZCは対象外）
@@ -197,9 +331,7 @@ exports.areaPolygon = onRequest(
       const response = await fetch(url, {
         signal: ac.signal,
         headers: {
-          "x-api-key": ZENRIN_KEY.value(),
-          "Authorization": "referer",
-          "Referer": "https://inuishingo.github.io/",
+          ...zenrinHeaders(),
         },
       });
       // zenrin と同じ方針：上流ステータスは握り潰さない。ただし本文は常にJSONを保証する。

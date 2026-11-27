@@ -7,8 +7,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;700&display=swap" rel="stylesheet">
 
-  <!-- TODO: 本番移行時に本番キー(js-api 本番ドメイン)へ差し替え。現状は検証環境キー(test-js)。 -->
-  <script src="https://test-js.zmaps-api.com/zma_loader.js?key=2xYL6LK8wxaJGUxZ8rwdD9rv4sHGXXX51pD8tLUW&auth=referer"></script>
+  <!-- ZENRIN 地図ローダーはログイン後に initMap() が動的に読み込む（loadZenrinLoader）。
+       接続先（検証/本番）とキーは functions/index.js の設定で決まり、このファイルには書かない。 -->
 
   <!-- SheetJS (xlsx): Excel出力に使用。グローバル XLSX を定義する -->
   <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
@@ -856,8 +856,37 @@
     };
 
     // ===== MAP =====
+    // ZENRIN 地図ローダー（zma_loader.js）を読み込む。接続先とJS用キーはログイン後に
+    // zenrin?type=config から受け取る（HTML にキーを書かないため）。成功したら {loaderUrl, mapType, env}。
+    let zenrinLoaderPromise = null;
+    function loadZenrinLoader() {
+      if (zenrinLoaderPromise) return zenrinLoaderPromise;
+      zenrinLoaderPromise = (async () => {
+        const res = await fetch(`${ZENRIN_PROXY}?type=config`, { headers: await zenrinAuthHeaders(), cache: "no-store" });
+        if (!res.ok) throw new Error(`zenrin config ${res.status}`);
+        const conf = await res.json();
+        await new Promise((resolve, reject) => {
+          const s = document.createElement("script");
+          s.src = conf.loaderUrl;
+          s.onload = resolve;
+          s.onerror = () => reject(new Error("zma_loader.js の読み込みに失敗"));
+          document.head.appendChild(s);
+        });
+        return conf;
+      })();
+      zenrinLoaderPromise.catch(() => { zenrinLoaderPromise = null; });   // 失敗時は次回やり直せるように
+      return zenrinLoaderPromise;
+    }
+
+    let mapInitStarted = false;   // ローダー取得中に二重起動しないため（map 代入まで非同期の間がある）
     function initMap() {
-      if (map) return;
+      if (map || mapInitStarted) return;
+      mapInitStarted = true;
+      loadZenrinLoader().catch(e => {
+        mapInitStarted = false;
+        console.error("ZENRIN loader", e);
+        showToast("地図の読み込みに失敗しました", "error");
+      }).then(zconf => { if (!zconf) return;
       ZMALoader.setOnLoad(function(mapOptions, error) {
         if (error) { console.error(error); return; }
         // 初期中心はログイン管理者の「店の所在地」。事務所での作業起点なので駅ではなく店に置く。
@@ -872,8 +901,8 @@
         mapOptions.mouseOperation = true;
         mapOptions.touchOperation = true;
         // 下地を常時「標準住宅地図デザイン」に（表札＋住居表示。大縮尺=ズームインで視認）。
-        // TODO: 本番キーでは契約発行の住宅地図デザインIDへ差し替え（検証環境は Ai3Y2Jwp）。
-        mapOptions.zipsMapType = 'Ai3Y2Jwp';
+        // マップタイプIDは functions/index.js の ZENRIN_MAP_TYPE が正（type=config で受け取る）。
+        mapOptions.zipsMapType = zconf.mapType || 'Ai3Y2Jwp';
 
         map = new ZDC.Map(
           document.getElementById("map"),
@@ -913,6 +942,7 @@
           function() { console.error("地図初期化失敗"); }
         );
       });
+      });
     }
 
     // ===== データ重畳（用途地域 / 地番）=====
@@ -923,11 +953,7 @@
     //                  取得は Cloud Functions の youto プロキシ経由（APIキーはSecret Manager）。
     //                  ※XKT002 は「用途地域名／建蔽率／容積率」のみ。防火地域・高度地区は取得できない。
     //
-    // TODO: bluemap の WMS_KEY が直書きのまま。このリポジトリは Public なので、
-    //       zenrin プロキシ経由に変えてキーをコードから消すこと（別タスク）。
-    const WMS_KEY        = "2xYL6LK8wxaJGUxZ8rwdD9rv4sHGXXX51pD8tLUW";
-    const BLUEMAP_BASE   = "https://test-web.zmaps-api.com/map/wms/bluemap";
-    const BLUEMAP_LAYERS = "lp1,ll1,lc1,lw1";
+    // 地番(bluemap)は zenrin プロキシ（type=bluemap）経由。キー・接続先・LAYERS は functions/index.js 側。
     // 地番/表札が読める閾値ズーム。引いて見えない時だけここまで寄せる（密集地でも読めるよう20）
     const ZOOM_READABLE  = 20;
     let youtoOn = false, chibanOn = false;
@@ -958,17 +984,16 @@
     };
     const YOUTO_FALLBACK = "#9CA3AF";   // 未知コードは灰色（ピンの FALLBACK_COLOR と同じ思想）
 
-    function wmsHeaders(){ return { "Content-Type":"application/x-www-form-urlencoded", "x-api-key":WMS_KEY, "Authorization":"referer" }; }
     function layerBBoxArr(){ const b=map.getLatLngBounds(); const sw=map.latlngToWebMercator(b.getSouthWest()); const ne=map.latlngToWebMercator(b.getNorthEast()); return [sw[0],sw[1],ne[0],ne[1]]; }
     function removeLayerWidget(slot){ if(layerWidgets[slot]){ try{ map.removeWidget(layerWidgets[slot]); }catch(e){} layerWidgets[slot]=null; } }
 
     // 地番(bluemap)のWMSラスタ重畳。用途地域は drawYoutoLayer()（GeoJSON）に分離済み。
     async function drawWmsLayer(slot){
-      const conf = {base:BLUEMAP_BASE,layers:BLUEMAP_LAYERS,name:'地番'};
+      const conf = {name:'地番'};
       const size=map.getMapSize(); const bbox=layerBBoxArr().join(",");
-      const params={ VERSION:"1.3.0",REQUEST:"GetMap",LAYERS:conf.layers,CRS:"EPSG:3857",BBOX:bbox,WIDTH:size.width,HEIGHT:size.height,FORMAT:"image/png" };
       try{
-        const res=await fetch(conf.base,{ method:"POST",headers:wmsHeaders(),body:new URLSearchParams(params) });
+        const q=new URLSearchParams({ type:"bluemap", bbox:bbox, w:String(size.width), h:String(size.height) });
+        const res=await fetch(ZENRIN_PROXY+"?"+q.toString(),{ headers: await zenrinAuthHeaders() });
         const ct=res.headers.get("content-type")||"";
         if(res.ok && ct.indexOf("image")!==-1){
           const blob=await res.blob(); const url=(window.URL||window.webkitURL).createObjectURL(blob);
@@ -3901,10 +3926,9 @@
       return { areaCode: areaCode, areaName: gm ? gm[1] : (a3 || null) };
     }
 
-    // 住所→座標は ZENRIN Web API forward（admin既存WMSと同じ3ヘッダ認証。word=住所→position=[lon,lat]）。
+    // 住所→座標は ZENRIN Web API forward を zenrin プロキシ（type=addr）経由で引く。word=住所→position=[lon,lat]。
     async function geocodeAddress(word) {
-      const url = "https://test-web.zmaps-api.com/search/address?word=" + encodeURIComponent(word);
-      const res = await fetch(url, { headers: { "x-api-key": WMS_KEY, "Authorization": "referer" } });
+      const res = await fetch(`${ZENRIN_PROXY}?type=addr&word=${encodeURIComponent(word)}`, { headers: await zenrinAuthHeaders() });
       const it = (await res.json()).result?.item?.[0];
       if (!it || !Array.isArray(it.position)) return null;
       // 市区町村コードは同じレスポンスに入っている（address_code2/3）＝追加リクエストなしで取れる。
@@ -4143,7 +4167,7 @@
       let address = "";
       let area = { areaCode: null, areaName: null };
       try {
-        const r = await fetch(`https://zenrin-ptddjpvgeq-an.a.run.app?type=reverse&lat=${latlng.lat}&lon=${latlng.lng}`, {
+        const r = await fetch(`${ZENRIN_PROXY}?type=reverse&lat=${latlng.lat}&lon=${latlng.lng}`, {
           headers: await zenrinAuthHeaders(),
         });
         const item = (await r.json()).result?.item?.[0] || null;
