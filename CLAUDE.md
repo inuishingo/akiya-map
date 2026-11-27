@@ -117,11 +117,15 @@ firebase functions:secrets:set REINFOLIB_KEY   # 不動産情報ライブラリ�
 - **Functions を先に deploy してから HTML を push する**（HTML は新しい type を前提にしているため逆順だと地図が出ない）。
 - deploy 前の localhost 確認：`index.html?zenrinEmu=1`（zenrin だけエミュレータ）／`admin.html?emu=1`（docs/local-dev.md）。
 
+- 本番用 Secret（`ZENRIN_PROD_KEY` / `ZENRIN_PROD_JS_KEY`）は**設定が prod のときだけ `defineSecret` で宣言**される。
+  未登録の Secret を宣言すると deploy が「Enter a value for ...」で止まるため（2026-11-27 に発生）。
+  → **必ず「secrets:set（登録）→ 設定を prod に変更 → deploy」の順**。登録前に prod にして deploy しないこと。
+
 **本番切替手順（2026-12-01 以降・乾が実行）**
 
 1. 本番コンソールで JS用・Web用のキーを分けて発行できるか確認する。分けられたら `firebase functions:secrets:set ZENRIN_PROD_JS_KEY` で登録し、`ZENRIN_PROD_JS_KEY_SET = true` にする
 2. 本番キーを登録：`firebase functions:secrets:set ZENRIN_PROD_KEY`
-3. `ZENRIN_ENV = "prod"` に変えて deploy：`firebase deploy --only functions:zenrin,functions:areaPolygon`
+3. 登録が済んでから `ZENRIN_ENV = "prod"` に変えて deploy：`firebase deploy --only functions:zenrin,functions:areaPolygon`
 4. 確認：ZENRIN 本番コンソールのリファラに `http://localhost:8000` を**確認中だけ**追加し、地図・住所検索・地番（愛知・京都で1件ずつ）を確かめたら**外す**。`https://inuishingo.github.io` は常時登録
 5. 戻すとき：`ZENRIN_ENV = "test"` に戻して同じコマンドで deploy
 

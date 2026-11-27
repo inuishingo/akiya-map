@@ -58,15 +58,20 @@ const ZENRIN_MAP_TYPE = "Ai3Y2Jwp";
 // Web API の Referer 認証で名乗るオリジン（ZENRIN 側に常時登録しているもの）
 const ZENRIN_REFERER = "https://inuishingo.github.io/";
 
-const ZENRIN_KEY = defineSecret("ZENRIN_KEY");                  // 検証
-const ZENRIN_PROD_KEY = defineSecret("ZENRIN_PROD_KEY");        // 本番 Web用（必須）
-const ZENRIN_PROD_JS_KEY = defineSecret("ZENRIN_PROD_JS_KEY");  // 本番 JS用（任意）
-const REINFOLIB_KEY = defineSecret("REINFOLIB_KEY");
-
 const ZENRIN_IS_PROD = ZENRIN_ENV === "prod";
 if (!ZENRIN_IS_PROD && ZENRIN_ENV !== "test") {
   throw new Error(`ZENRIN_ENV は "test" か "prod" を指定してください（現在: ${ZENRIN_ENV}）`);
 }
+
+// 【注意】defineSecret は「呼んだ時点で deploy 対象の Secret として宣言」される。
+//   未登録の Secret を宣言すると deploy が値の入力を求めて止まる（2026-11-27 に実際に発生）。
+//   そのため本番用は、使う設定のときだけ宣言する（test の間は宣言しない＝本番キー未登録でも deploy できる）。
+const ZENRIN_KEY = defineSecret("ZENRIN_KEY");                  // 検証
+const ZENRIN_PROD_KEY = ZENRIN_IS_PROD
+  ? defineSecret("ZENRIN_PROD_KEY") : null;                     // 本番 Web用（必須）
+const ZENRIN_PROD_JS_KEY = (ZENRIN_IS_PROD && ZENRIN_PROD_JS_KEY_SET)
+  ? defineSecret("ZENRIN_PROD_JS_KEY") : null;                  // 本番 JS用（任意）
+const REINFOLIB_KEY = defineSecret("REINFOLIB_KEY");
 const ZENRIN_WEB_BASE = ZENRIN_HOSTS[ZENRIN_ENV].web;
 const ZENRIN_JS_BASE = ZENRIN_HOSTS[ZENRIN_ENV].js;
 // 関数に紐付ける Secret（環境ごとに必要なものだけ）
