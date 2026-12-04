@@ -3577,6 +3577,7 @@
           <label class="oc-toggle" onclick="event.stopPropagation()">
             <input type="checkbox" ${p.otherCompany ? "checked" : ""} onchange="toggleOtherCompany('${p.id}',this.checked)"> 🏢 他社物件（他社看板）
           </label>
+          ${rewardRowHTML(p)}
           ${p.chibanDiag?.reason ? `<div class="chiban-diag">⚠ 地番：${escAttr(chibanDiagText(p.chibanDiag))}</div>` : ""}
           ${devLocHTML(p)}
           ${exported ? `<div class="export-line">✓ Excel出力済 ${exportedMD}${exportedByName ? ` ・ ${exportedByName}` : ""}</div>` : ""}
@@ -4250,6 +4251,39 @@
         await updateDoc(doc(db, "pins", id), { otherCompany: checked });
         showToast(checked ? "他社物件に設定しました" : "他社物件を解除しました");
       } catch(e) { showToast("更新に失敗しました", "error"); }
+    };
+
+    // ===== 報酬対象外の印（業務委託の出来高の件数から除くピン）=====
+    // 空家MAPには「印と理由」だけを持つ。件数の集計と報酬の計算は HM Cloud 側（このリポジトリは公開なので単価・金額は置かない）。
+    // 理由：居住中／重複／位置不正／その他。だれが・いつも残す。印は管理者だけが付け外しできる（firestore.rules で本人は変えられない）。
+    const REWARD_REASONS = ["居住中", "重複", "位置不正", "その他"];
+    const DUP_RADIUS_M = 10;   // この距離以内に別のピンがあれば「重複の可能性」を出す（印を付けるかは人が決める）
+    function nearbyPins(p) {
+      if (p.lat == null || p.lng == null) return [];
+      const cos = Math.cos(p.lat * Math.PI / 180);
+      return allPins.filter(q => q.id !== p.id && q.lat != null && q.lng != null
+        && Math.hypot((q.lat - p.lat) * 110540, (q.lng - p.lng) * 111320 * cos) <= DUP_RADIUS_M);
+    }
+    function rewardRowHTML(p) {
+      const near = nearbyPins(p);
+      const dup = near.length
+        ? `<div class="reward-dup" title="${escAttr(near.map(q => `${jstYmdHm(q.createdAt)} ${staffName(q.email)}`).join(" / "))}">⚠ 重複の可能性：${DUP_RADIUS_M}m以内に別のピン${near.length}件（${escAttr(near.slice(0, 2).map(q => `${jstYmdHm(q.createdAt)} ${staffName(q.email)}`).join("、"))}${near.length > 2 ? " ほか" : ""}）</div>`
+        : "";
+      const value = p.rewardExcluded ? (p.rewardExcludedReason || "その他") : "";
+      const by = p.rewardExcluded && p.rewardExcludedBy ? `<span class="reward-by">${escAttr(staffName(p.rewardExcludedBy))} ${jstYmdHm(p.rewardExcludedAt)}</span>` : "";
+      return `${dup}<label class="reward-row ${p.rewardExcluded ? "excluded" : ""}" onclick="event.stopPropagation()">報酬
+        <select onchange="saveReward('${p.id}',this.value)">
+          <option value="" ${value ? "" : "selected"}>対象</option>
+          ${REWARD_REASONS.map(r => `<option value="${r}" ${value === r ? "selected" : ""}>対象外（${r}）</option>`).join("")}
+        </select>${by}</label>`;
+    }
+    window.saveReward = async (id, reason) => {
+      try {
+        await updateDoc(doc(db, "pins", id), reason
+          ? { rewardExcluded: true, rewardExcludedReason: reason, rewardExcludedBy: auth.currentUser?.email || "", rewardExcludedAt: new Date().toISOString() }
+          : { rewardExcluded: deleteField(), rewardExcludedReason: deleteField(), rewardExcludedBy: deleteField(), rewardExcludedAt: deleteField() });
+        showToast(reason ? `報酬対象外（${reason}）にしました` : "報酬の対象に戻しました");
+      } catch(e) { showToast("保存に失敗しました", "error"); }
     };
 
     // ===== UPDATE STATUS =====
@@ -5293,6 +5327,11 @@
     .confirm-ref-btn:hover { background: #15803d; }
 
     /* 他社物件トグル（admin手動付替・移行用）。黄土色アクセント。 */
+    .reward-row { display: flex; align-items: center; gap: 6px; margin-top: 6px; font-size: 12px; color: #374151; }
+    .reward-row select { font-size: 12px; padding: 2px 4px; }
+    .reward-row.excluded select { background: #fee2e2; color: #991b1b; font-weight: 700; }
+    .reward-by { font-size: 11px; color: #6b7280; }
+    .reward-dup { margin-top: 6px; font-size: 11px; color: #92400e; background: #fef3c7; border-radius: 4px; padding: 2px 6px; }
     .oc-toggle { display: flex; align-items: center; gap: 6px; margin-top: 8px;
       font-size: 12px; font-weight: 600; color: #92400e; cursor: pointer; user-select: none; }
     .oc-toggle input { width: 15px; height: 15px; accent-color: #CA8A04; cursor: pointer; }
