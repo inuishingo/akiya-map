@@ -117,6 +117,7 @@
     const ADMIN_DEFAULT_ZOOM  = 18;
     let   labelsShown         = false;  // 直近の renderAllMarkers が実際にラベルを描いたか（閾値跨ぎの検出用）
     let reviewOnly = false;     // 「⚠️ 要調査のみ」フィルタ（赤ラベル＝住所不明 or 地番未取得 だけ表示）
+    let kozuOnly = false;       // 「📄 公図が必要のみ」フィルタ（kozuNeeded===true のピンだけ表示）
     let activeStaffFilter = "all";
     let activeDateFilter = "all";
     let activeGroupFilter = "all";   // 上部カウンターのグループ絞り（all|building|land|ng）。ハイライトにも使用
@@ -2532,6 +2533,12 @@
       renderList();
       relayoutVisiblePins();
     };
+    // 公図が必要のみ：カードの「公図が必要」に✓（kozuNeeded===true）が付いたピンだけ。他の絞り込みとは filtered() 内で AND。
+    window.setKozuOnly = (on) => {
+      kozuOnly = !!on;
+      renderList();
+      relayoutVisiblePins();
+    };
 
     // 総件数クリック → グループ絞りを解除して全グループ表示（＋要調査トグルもOFFへ）。
     // DD/担当者/日付/検索は独立ANDなので触らない（各自の「すべて」で解除）。
@@ -2540,6 +2547,9 @@
       reviewOnly = false;
       const cb = document.getElementById("reviewOnlyToggle");
       if (cb) cb.checked = false;
+      kozuOnly = false;   // 公図が必要のみも同じく解除
+      const kb = document.getElementById("kozuOnlyToggle");
+      if (kb) kb.checked = false;
       updateStatsHighlight();
       renderList();
       relayoutVisiblePins();
@@ -3395,6 +3405,7 @@
       const q = searchQuery.trim().toLowerCase();
       return allPins.filter(p => {
         const reviewOk = !reviewOnly || isReviewFlagged(p);   // 要調査のみON時は赤ラベルだけ
+        const kozuOk   = !kozuOnly || p.kozuNeeded === true;  // 公図が必要のみON時は✓付きだけ
         const staffOk  = activeStaffFilter  === "all" || p.email === activeStaffFilter;
         const dateOk   = activeDateFilter   === "all" || jstYmd(p.createdAt) === activeDateFilter;
         const searchOk = matchesSearch(p, q);   // 既存フィルタの最後に重ねがけ（AND）
@@ -3405,7 +3416,7 @@
                       || (activeAreaFilter === AREA_NONE ? !p.areaCode : p.areaCode === activeAreaFilter);
         // 周回絞り：NG系(永久ピン)は周回に無関係で常時通過。それ以外は指定周回に一致するもののみ。
         const roundOk = isPermanentPin(p) || activeRoundFilter === "all" || roundOf(p) === Number(activeRoundFilter);
-        return reviewOk && staffOk && dateOk && searchOk && statusOk && ocOk && areaOk && roundOk;
+        return reviewOk && kozuOk && staffOk && dateOk && searchOk && statusOk && ocOk && areaOk && roundOk;
       });
     }
 
@@ -3458,7 +3469,7 @@
     function filterSignature() {
       // JSON化して連結する。区切り文字を自前で持つと searchQuery(自由入力)に同じ文字が来た時に
       // 別条件が同じ署名になり得るため、値の境界が壊れない形にしておく。
-      return JSON.stringify([reviewOnly, activeStaffFilter, activeDateFilter, searchQuery,
+      return JSON.stringify([reviewOnly, kozuOnly, activeStaffFilter, activeDateFilter, searchQuery,
         activeGroupFilter, activeStatusFilter, otherCompanyFilter, activeAreaFilter, activeRoundFilter]);
     }
     window.showMoreList = () => { listLimit += LIST_PAGE_SIZE; renderList(); };
@@ -3485,17 +3496,20 @@
       const selIdx = selectedPinId ? pins.findIndex(p => p.id === selectedPinId) : -1;
       if (selIdx >= listLimit) shown.unshift(pins[selIdx]);
       const container = document.getElementById("pinList");
+      // 報酬対象外は選べない。選択中に対象外になった（onSnapshot で届いた）ピンはここで選択から外す。
+      if (checkedIds.size) for (const p of allPins) if (p.rewardExcluded === true) checkedIds.delete(p.id);
       const hasChecked = checkedIds.size > 0;
 
       document.getElementById("bulkDeleteBtn").style.display = hasChecked ? "flex" : "none";
       document.getElementById("bulkDeleteBtn").textContent = `🗑 ${checkedIds.size}件削除`;
 
-      // 全選択チェックボックスの状態を「現在表示中のピン」基準で同期
+      // 全選択チェックボックスの状態を「現在表示中のピン（報酬対象外を除く）」基準で同期
       const selCb = document.getElementById("selectAllCheck");
       if (selCb) {
-        const allChecked = pins.length > 0 && pins.every(p => checkedIds.has(p.id));
+        const selectable = pins.filter(p => p.rewardExcluded !== true);
+        const allChecked = selectable.length > 0 && selectable.every(p => checkedIds.has(p.id));
         selCb.checked = allChecked;
-        selCb.indeterminate = !allChecked && pins.some(p => checkedIds.has(p.id));
+        selCb.indeterminate = !allChecked && selectable.some(p => checkedIds.has(p.id));
       }
       const selCnt = document.getElementById("selectCount");
       if (selCnt) selCnt.textContent = checkedIds.size ? `${checkedIds.size}件選択中` : "";
@@ -3518,6 +3532,7 @@
         const sTextColor = isExclude ? "#111827" : "#fff";
         const date = jstYmdHm(p.createdAt);   // 「2026-08-23 14:32」。未設定は関数側が「—」を返す
         const isChecked = checkedIds.has(p.id);
+        const rewardEx = p.rewardExcluded === true;   // 報酬対象外：選択・Excel出力の対象にしない
         const isSelected = selectedPinId === p.id;
         // Excel出力済み（exportedAt あり）はグレーアウト＋出力済行で未出力と区別。
         // 「拾った情報(発見日/担当者)」と「出力した情報」を分けるためカード末尾に独立行で出す。
@@ -3535,8 +3550,10 @@
         return `
         <div class="pin-card ${exported ? "exported" : ""} ${isChecked ? "checked" : ""} ${isSelected ? "selected" : ""} ${isPastRound(p) ? "past" : ""}" id="card-${p.id}" onclick="selectPin('${p.id}');closeMobileList()">
           <div class="pin-card-top">
-            <input type="checkbox" class="pin-check" ${isChecked ? "checked" : ""}
-              onclick="toggleCheck('${p.id}',event)">
+            ${rewardEx
+              ? `<span class="pin-check-wrap" title="報酬対象外のため出力不可" onclick="event.stopPropagation()"><input type="checkbox" class="pin-check" disabled></span>`
+              : `<input type="checkbox" class="pin-check" ${isChecked ? "checked" : ""}
+              onclick="toggleCheck('${p.id}',event)">`}
             ${p.seqNo != null ? `<span class="pin-seq">${fmtSeq(p.seqNo)}</span>` : ""}
             <span class="status-badge" style="background:${sColor};color:${sTextColor}">${sLabel}</span>
             ${p.otherCompany ? `<span class="oc-badge" title="他社看板">🏢 他社物件</span>` : ""}
@@ -3560,6 +3577,9 @@
                   ? `<button class="confirm-ref-btn" onclick="confirmRefChiban('${p.id}',event)" title="この参考地番を正として確定（打ち直し不要）">✓ ${escAttr(p.chiban)} で確定</button>`
                   : "")}
           </div>
+          <label class="kozu-need" onclick="event.stopPropagation()" title="公図を取らないと地番がわからないピンの印">
+            <input type="checkbox" ${p.kozuNeeded === true ? "checked" : ""} onchange="saveKozuNeeded('${p.id}',this.checked)"> 📄 公図が必要
+          </label>
           ${p.memo ? `<div class="surveyor-memo">📝 調査員メモ：${escAttr(p.memo)}</div>` : ""}
           <div class="pin-detail-row memo-row">
             <span class="detail-label">メモ</span>
@@ -3589,14 +3609,14 @@
     window.toggleCheck = (id, e) => {
       e.stopPropagation();
       if (checkedIds.has(id)) { checkedIds.delete(id); }
-      else { checkedIds.add(id); }
+      else if (allPins.find(p => p.id === id)?.rewardExcluded !== true) { checkedIds.add(id); }   // 報酬対象外は選ばない（保険）
       renderList();
     };
 
-    // ===== 全選択 / 全解除（現在表示中のピン基準） =====
+    // ===== 全選択 / 全解除（現在表示中のピン基準・報酬対象外は選ばない） =====
     window.toggleSelectAll = (el) => {
       const pins = filtered();
-      if (el.checked) { pins.forEach(p => checkedIds.add(p.id)); }
+      if (el.checked) { pins.forEach(p => { if (p.rewardExcluded !== true) checkedIds.add(p.id); }); }
       else { pins.forEach(p => checkedIds.delete(p.id)); }
       renderList();
     };
@@ -4286,6 +4306,18 @@
       } catch(e) { showToast("保存に失敗しました", "error"); }
     };
 
+    // ===== 公図が必要の印（kozuNeeded）=====
+    // 公図を取らないと地番がわからないピンの印。ONで kozuNeeded:true＋だれが・いつ、OFFで3つとも消す。
+    // 地図上の「公図取得済みマーク（kouzu_marks）」とは別物。地番・needsReview には影響させない。
+    window.saveKozuNeeded = async (id, on) => {
+      try {
+        await updateDoc(doc(db, "pins", id), on
+          ? { kozuNeeded: true, kozuNeededBy: auth.currentUser?.email || "", kozuNeededAt: new Date().toISOString() }
+          : { kozuNeeded: deleteField(), kozuNeededBy: deleteField(), kozuNeededAt: deleteField() });
+        showToast(on ? "公図が必要の印を付けました" : "公図が必要の印を外しました");
+      } catch(e) { showToast("保存に失敗しました", "error"); renderList(); }   // 失敗時はチェックを元の値に戻す
+    };
+
     // ===== UPDATE STATUS =====
     window.updateStatus = async (id, status) => {
       try {
@@ -4313,12 +4345,17 @@
       //  チェックあり → チェックした案件のみ出力／チェックなし → 表示中(filtered)全体を出力（普段の運用）。
       // 「除外エリアを除く」ON（既定）なら、除外エリア内のピンを外す（チェックで選んだピンも外す）。
       //  外したピンには exportedAt も付けない＝ピンのデータは一切変えない。
-      const targets = selectionTargets();
+      // 報酬対象外（rewardExcluded）は出力しない（選択できないようにしてあるが、チェックなし＝表示中全体の出力でも外す）。
+      //  外したピンには exportedAt も付けない。
+      const all = selectionTargets();
+      const rewardEx = all.filter(p => p.rewardExcluded === true);
+      const targets = all.filter(p => p.rewardExcluded !== true);
       const zoned = zoneExcludeOn ? targets.filter(p => pinZone(p)) : [];
       const pins = zoneExcludeOn ? targets.filter(p => !pinZone(p)) : targets;
-      const zonedNote = zoned.length ? `・除外エリア内 ${zoned.length}件を除外` : "";
+      const zonedNote = (zoned.length ? `・除外エリア内 ${zoned.length}件を除外` : "")
+                      + (rewardEx.length ? `・報酬対象外 ${rewardEx.length}件を除外` : "");
       if (pins.length === 0) {
-        showToast(zoned.length ? `出力対象のピンがありません（除外エリア内 ${zoned.length}件を除外）` : "出力対象のピンがありません", "error");
+        showToast(zonedNote ? `出力対象のピンがありません（${zonedNote.slice(1)}）` : "出力対象のピンがありません", "error");
         return;
       }
       if (typeof XLSX === "undefined") { showToast("Excelライブラリの読込に失敗しました", "error"); return; }
@@ -5132,6 +5169,9 @@
     }
     .review-toggle:hover { border-color: #ef4444; }
     .review-toggle input { width: 15px; height: 15px; cursor: pointer; accent-color: #ef4444; }
+    .review-toggle.kozu-toggle { flex: 0 0 auto; }
+    .review-toggle.kozu-toggle:hover { border-color: #06B6D4; }
+    .review-toggle.kozu-toggle input { accent-color: #06B6D4; }
 
     /* 検索バー：要調査トグルの直下。インクリメンタル＋×クリア。 */
     .search-bar {
@@ -5277,6 +5317,10 @@
 
     .pin-card-top { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
     .pin-check { width: 16px; height: 16px; cursor: pointer; flex-shrink: 0; }
+    .pin-check-wrap { display: inline-flex; flex-shrink: 0; cursor: not-allowed; }   /* disabled の input はホバーの title を出さないので外側に持たせる */
+    .pin-check:disabled { opacity: .35; cursor: not-allowed; pointer-events: none; }
+    .kozu-need { display: inline-flex; align-items: center; gap: 4px; margin: 2px 0 4px 40px; font-size: 12px; color: #0e7490; cursor: pointer; }
+    .kozu-need input { width: 14px; height: 14px; accent-color: #06B6D4; cursor: pointer; }
     .pin-seq { font-size: 13px; font-weight: 800; color: #334155; font-variant-numeric: tabular-nums; flex-shrink: 0; }
     .status-badge { padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 700; }
     /* 他社物件バッジ（状態色は保持し重畳表示。黄土色#CA8A04で識別） */
@@ -5677,6 +5721,10 @@
       <label class="review-toggle">
         <input type="checkbox" id="reviewOnlyToggle" onchange="setReviewOnly(this.checked)">
         <span>⚠️ 要調査のみ（住所不明・地番未取得）</span>
+      </label>
+      <label class="review-toggle kozu-toggle">
+        <input type="checkbox" id="kozuOnlyToggle" onchange="setKozuOnly(this.checked)">
+        <span>📄 公図が必要のみ</span>
       </label>
     </div>
 
