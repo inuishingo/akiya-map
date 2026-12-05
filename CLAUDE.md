@@ -44,7 +44,10 @@ chibanManual        // boolean — true when chiban was hand-edited. Manual edit
 needsReview         // boolean — flags ambiguous auto-results for clerk review (連棟/残地併存 等). Cleared (set false) on manual chiban edit. ※auto-flagging logic is a later phase; only the clear-on-edit side is implemented now
 reviewReason        // string — short JP label for why needsReview was set; removed (deleteField) on manual chiban edit
 rewardExcluded      // boolean — 報酬対象外の印（業務委託の出来高の件数から除く）。admin.html で管理者だけが付け外し（firestore.rules で本人は変更不可）
-rewardExcludedReason// 居住中／重複／位置不正／その他。rewardExcludedBy(email)・rewardExcludedAt(ISO) も残す。単価・金額はこのリポジトリ（公開）に置かず HM Cloud 側で集計・計算する
+rewardExcludedReason// 居住中／重複／位置不正／その他。rewardExcludedBy(email)・rewardExcludedAt(ISO) も残す。単価・金額はこのリポジトリ（公開）に置かず HM Cloud 側で集計・計算する。rewardExcluded===true のピンは admin.html で選択・Excel出力できない（出力処理でも除外）
+kozuNeeded          // boolean — 「📄 公図が必要」の印（公図を取らないと地番がわからないピン）。admin.html のカードで付け外し、「📄 公図が必要のみ」で絞り込み。地番・needsReview には影響しない
+kozuNeededBy        // string — 印を付けた人のメール。kozuNeededAt(ISO) と合わせて、印を外すと3項目とも deleteField で削除
+                    //   ※地図の「公図取得済みマーク」（kouzu_marks コレクション）とは別物。地番欄に「公図」と文字で書いた既存ピン（名古屋259件・2026-12-05時点）は未移行
 ```
 
 **地番の手修正は最優先**: 地番は現場(index.html のピンモーダル)・事務所(admin.html のインライン)どちらでも編集可。手修正すると `chibanManual:true` が立ち、`needsReview` 解除＋`reviewReason` 削除。`chibanManual===true` の doc は、今後の自動再取得・再処理で**自動値で上書きしてはならない**（コードで必ずガードする）。
