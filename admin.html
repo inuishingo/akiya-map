@@ -4341,7 +4341,7 @@
       return [a, ""];
     }
     // ===== 冊子照合（legacy_keys）=====
-    // 冊子時代（2025/1〜2026/8）の取得済みリストの「市区町村コード|町名|地番」キー（約9.9万件）と、
+    // DM送付済みリスト（2025/1/23〜2026/11/19）の「市区町村コード|町名|地番」キー（107,700件）と、
     // 出力するピンの地番を突き合わせ、Excel の「冊子照合」列に入れる。投入は scripts/legacy_match/load_legacy_keys.py（REST）。
     // ── LEGACY_NORM BEGIN ──（scripts/legacy_match/legacy_norm.py の移植。parity_test.py で同じキーが出ることを確認済み。
     //    片方だけ直すとキーがずれて一致しなくなるので、必ず両方同時に直すこと）
@@ -4435,7 +4435,11 @@
     // ピン配列 → Map(pinId → 列の文字列) と件数。読込に失敗しても例外は投げず「照合できず」にする（出力は止めない）。
     // 判定：完全一致（最新送付日から3年以内＝取得済み／3年超＝再取得目安）→ 親番一致・枝番違い＝要確認 → 一致なし＝空欄。
     //       親番±2 は偶然一致が多いので使わない。地番が数字でない等は「照合不可（…）」。
+    //       地番が完全一致しても、合った町名がすべてピンの町名より長い（ピンに小字が無く、リスト側にだけ小字がある）ときは
+    //       別の小字の同じ地番かもしれないので「要確認（町名違い）」にする。ピンと同じ町名・リストの町名のほうが短いものが
+    //       1つでもあれば、そちらだけで「取得済み」「再取得目安」を出す（送付日・No. もそちらの doc から取る）。
     // 表示：取得済み（YYYY/MM/DD送付・No.XXXXXXX）／再取得目安（…・No.…）／要確認（枝番違い・No.XXXXXXX：相手の地番）
+    //       ／要確認（町名違い・No.XXXXXXX：相手の町名と地番）
     //       No.＝冊子の物件No.（bookletIds）。複数あれば「No.XXXXXXX 他1件」。相手の地番は3筆まで「・」で並べ、超えたら「…」。
     async function legacyMatchPins(pins) {
       const out = new Map();
@@ -4478,8 +4482,17 @@
           qs.forEach(d => { const x = d.data(); if (!oyaHit.has(x.oyaKey)) oyaHit.set(x.oyaKey, []); oyaHit.get(x.oyaKey).push(x); });
         }));
         work.forEach(w => {
-          const exact = w.cands.map(t => hit.get(legacyKeyId(w.code, t, w.cb))).filter(Boolean);
-          if (exact.length) {
+          const exactAll = w.cands.map(t => ({ t, d: hit.get(legacyKeyId(w.code, t, w.cb)) })).filter(x => x.d);
+          // ピンと同じ町名、またはリストの町名のほうが短い一致だけを「取得済み」の根拠にする
+          const exact = exactAll.filter(x => x.t.length <= w.town.length).map(x => x.d);
+          if (exactAll.length && !exact.length) {
+            // 合った町名がすべてピンの町名より長い（ピンに小字が無い）→ 別の小字の同じ地番かもしれない
+            const partners = exactAll.map(x => x.d);
+            const pairs = [...new Set(partners.map(d => d.town + d.chiban))].sort((a, b) => a.localeCompare(b, "ja", { numeric: true }));
+            const pairStr = pairs.slice(0, 3).join("・") + (pairs.length > 3 ? "…" : "");
+            const no = noStr(partners);
+            out.set(w.p.id, `要確認（町名違い${no ? "・" + no : ""}：${pairStr}）`); cnt.要確認++;
+          } else if (exact.length) {
             const latest = exact.map(d => d.latest).sort().pop();     // 複数町名で当たったら最新の送付日を採る
             const [y, m, d] = latest.split("-");
             const old = `${+y + 3}-${m}-${d}` < today;               // 最新送付日から3年超
