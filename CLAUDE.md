@@ -167,6 +167,22 @@ C. 復元（保険）：アーカイブ済みを見る履歴表示モード→�
 - status未設定の既存マスはactive扱いで後方互換（フィールド無し＝active と解釈。これをやらないと既存の塗りが全部消えて見える事故になる）
 - 別ブランチ（feature/grid-archive）で実装、グリッド本体の本番安定を確認後に着手
 
+## legacy_keys / legacy_towns（冊子照合・2026-12 追加）
+
+DM送付済みリスト（2025/1/23〜2026/11/19・91便。冊子時代の79便＋2026/8/20以降の12便）を、admin.html の Excel 出力の「冊子照合」列（既存13列の後ろ）で自動照合するためのデータ。
+- 元データ：社内共有フォルダの「送信済データ」（`DMN<yyyymmdd>` フォルダ×CP932 CSV。パスは `load_legacy_keys.py` の `SRC`。**読むだけ・書き込み禁止**）。冊子時代の79便は `Downloads\空家リスト` の CSV と同一
+- `legacy_keys/{市区町村コード|町名|地番}`：`dates[]`（送付日）・`latest`・`bookletIds[]`（冊子の物件No.7桁＝DMシステムの物件No.）・`muni`・`code`・`town`・`chiban`・`oyaKey`（`code|town|親番`）・`kinds`・`srcRows`。107,700件（2026-12-08 v2 投入）
+- `legacy_towns/{市区町村コード}`：`code`・`muni`・`towns[]`（小字の有無ゆれの前方一致用）。73件
+- doc ID の `/` は `%2F`、`%` は `%25` に置換（現データでは該当0件）。**所有者名・送付先住所は持たない**
+- rules：read は isAdmin のみ、write は全員不可。投入・再投入は `scripts/legacy_match/load_legacy_keys.py`（REST＋refresh token・既定 dry-run・`--commit` で上書き投入）。元データ・中間ファイルは repo に置かない（public）
+- 便が増えたら同じスクリプトを PowerShell から流し直す（Git Bash だと UNC パスが崩れる）。**毎回 全便から作り直して全件上書き**（追加分だけ書くと既存キーの送付日・No.が欠ける）。`--compare <前回dump> --dump <今回dump>` で増分を確認してから `--commit`。dump は住所入りなので repo の外に置く（v1/v2 の控えは `Downloads\legacy_backup\`・SHA256SUMS.txt 付き）
+- スクリプトは書き込み（set）だけで削除はしない。前回にあって今回無いキーが出たら、別途消すかを判断する（v2 では 0 件）
+- 正規化は `scripts/legacy_match/legacy_norm.py` と admin.html の `LEGACY_NORM BEGIN〜END` が**同じキーを出す必要がある**。片方を直したら `parity_test.py` を流す（全ピン＋境目ケース）
+- 市区町村の判定は「郡を外す前」に一度当て、当たらないときだけ「〜郡」を外して当て直す（先に外すと「鈴鹿市郡山町」が「鈴鹿市郡」ごと削れて判定不可になる。2026-12 修正）
+- 町名は元 CSV の表記どおりに持つ（直さない）。元データ側の誤記（例：春日井市「宮宮町」。ZENRIN に該当の町名が無く、宮町宮町の誤記とみられる）は一致しないので空欄になる
+- 列の値：完全一致＝`取得済み（YYYY/MM/DD送付・No.XXXXXXX）`（最新送付日から3年超は `再取得目安（…）`）／親番一致・枝番違い＝`要確認（枝番違い・No.XXXXXXX：相手の地番）`（No.が複数なら `No.XXXXXXX 他N件`）／一致なし＝空欄／地番が数字でない等＝`照合不可（地番なし|市区町村不明）`／読込失敗＝`照合できず`（出力は止めない）。親番±2 は偶然一致が多いので使わない
+- 後で第0周ピン作成（D便）の元データにも使う
+
 ## survey_grids（調査グリッド）スキーマ
 
 固定250mメッシュの調査済みマス。`index.html` の `toggleGridCell` が set/delete。doc ID = `G_{row}_{col}`。

@@ -18,7 +18,7 @@
     import { getAuth, connectAuthEmulator, signInWithEmailAndPassword, signOut, onAuthStateChanged,
              EmailAuthProvider, reauthenticateWithCredential, updatePassword }
       from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
-    import { getFirestore, connectFirestoreEmulator, collection, getDocs, getDoc, addDoc, updateDoc, deleteDoc, doc, deleteField, onSnapshot, query, where, orderBy, runTransaction, serverTimestamp, setDoc, writeBatch, arrayUnion }
+    import { getFirestore, connectFirestoreEmulator, collection, getDocs, getDoc, addDoc, updateDoc, deleteDoc, doc, deleteField, onSnapshot, query, where, orderBy, runTransaction, serverTimestamp, setDoc, writeBatch, arrayUnion, documentId }
       from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
     import { getFunctions, connectFunctionsEmulator, httpsCallable }
       from "https://www.gstatic.com/firebasejs/10.12.0/firebase-functions.js";
@@ -4340,6 +4340,169 @@
       if (m2) return [m2[1].trim(), m2[2].trim()];
       return [a, ""];
     }
+    // ===== 冊子照合（legacy_keys）=====
+    // 冊子時代（2025/1〜2026/8）の取得済みリストの「市区町村コード|町名|地番」キー（約9.9万件）と、
+    // 出力するピンの地番を突き合わせ、Excel の「冊子照合」列に入れる。投入は scripts/legacy_match/load_legacy_keys.py（REST）。
+    // ── LEGACY_NORM BEGIN ──（scripts/legacy_match/legacy_norm.py の移植。parity_test.py で同じキーが出ることを確認済み。
+    //    片方だけ直すとキーがずれて一致しなくなるので、必ず両方同時に直すこと）
+    const LEGACY_KANJI = { "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10 };
+    function legacyKan2num(s) {
+      if (/^\d+$/.test(s)) return parseInt(s, 10);
+      if (s === "十") return 10;
+      if (s.includes("十")) {
+        const [a, b] = s.split("十");
+        return (a ? (LEGACY_KANJI[a] ?? 1) : 1) * 10 + (b ? (LEGACY_KANJI[b] ?? 0) : 0);
+      }
+      return LEGACY_KANJI[s] ?? null;
+    }
+    function legacyBaseNorm(s) {
+      s = (s || "").normalize("NFKC");
+      s = s.replace(/\s+/gu, "");
+      s = s.replace(/(?<=\d)[‐‑‒–—―−ーｰ－](?=\d)/g, "-");   // 数字に挟まれた各種ハイフン・長音 → "-"
+      s = s.replace(/ヶ/g, "ケ").replace(/ヵ/g, "カ");
+      s = s.replace(/\([^)]*\)/g, "");                       // ふりがな括弧を外す
+      s = s.replace(/([一二三四五六七八九十]+)丁目/g, (m, k) => { const n = legacyKan2num(k); return n == null ? m : n + "丁目"; });
+      return s;
+    }
+    function legacyNormTown(t) {
+      return t.replace(/大字/g, "").replace(/(?<=.)字/gs, "");   // 先頭以外の「字」（小字の前置き）を外す
+    }
+    // '123番地4' '123番4' '123の4' '123-4号' → '123-4'。数字で始まらないものは null。
+    function legacyNormChiban(c) {
+      c = legacyBaseNorm(c);
+      c = c.replace(/(?<=\d)(番地|番|の)(?=\d)/g, "-");
+      c = c.replace(/(番地|番|号)$/, "");
+      c = c.replace(/^-+|-+$/g, "");
+      if (!/^\d+(-\d+)*$/.test(c)) return null;
+      return c.split("-").map(x => x.replace(/^0+(?=\d)/, "")).join("-");
+    }
+    // 市区町村の判定（legacy_norm.py の strict と同じ：都道府県の後ろを最長前方一致）。マスタは SHK_PREFS（対象5府県）。
+    // 郡を先に外すと「鈴鹿市郡山町」が「鈴鹿市郡」ごと削られるので、まず郡を外さずに当て、当たらなければ外して当て直す。
+    function legacyStrict(a0) {
+      const a = (a0 || "").normalize("NFKC").trim();
+      if (!a) return [null, null];
+      const prefs = Object.keys(SHK_PREFS).sort((x, y) => y.length - x.length);
+      const pref = prefs.find(p => a.startsWith(p));
+      if (!pref) return [null, null];
+      const rest0 = a.slice(pref.length);
+      for (const rest of [rest0, rest0.replace(/^.{1,4}郡/, "")]) {
+        let best = null;
+        for (const [c, n] of SHK_PREFS[pref]) {
+          if (n && rest.startsWith(n) && (!best || n.length > best[1].length)) best = [c, n];
+        }
+        if (best) return best;
+      }
+      return [null, null];
+    }
+    // 住所 → [areaCode, 町名, 末尾の数字部]。ピンの areaName が住所に含まれていればそれで市区町村部分を切る。
+    function legacySplitAddr(addr, areaCode, areaName) {
+      const a = legacyBaseNorm(addr);
+      const [code, name] = (areaCode && areaName && a.includes(areaName)) ? [areaCode, areaName] : legacyStrict(a);
+      if (!code) return [null, null, null];
+      const rest = a.slice(a.indexOf(name) + name.length);
+      const m = rest.match(/(\d+(番地|番|号|-|の)?)+$/);
+      const num = m ? m[0] : "";
+      const town = m ? rest.slice(0, m.index) : rest;
+      return [code, legacyNormTown(town), num];
+    }
+    function legacyEnc(s) { return s.replace(/%/g, "%25").replace(/\//g, "%2F"); }
+    function legacyKeyId(code, town, chiban) { return legacyEnc(`${code}|${town}|${chiban}`); }
+    function legacyOyaKey(code, town, chiban) { return legacyEnc(`${code}|${town}|${parseInt(chiban.split("-")[0], 10)}`); }
+    // ピン → {ok:true, code, town, cb} ／ {ok:false, why:"地番なし"|"市区町村不明"}
+    function legacyPinParts(address, chiban, areaCode, areaName) {
+      const cb = legacyNormChiban(chiban || "");
+      let [code, town] = legacySplitAddr(address || "", areaCode, areaName);
+      code = areaCode || code;
+      if (!cb) return { ok: false, why: "地番なし" };
+      if (!code || town == null) return { ok: false, why: "市区町村不明" };
+      return { ok: true, code, town, cb };
+    }
+    // 冊子の町名一覧から候補町名を返す（完全一致を優先、無ければ前方一致＝小字の有無ゆれ。差分に「丁目」を含むものは不可）
+    function legacyFindTowns(towns, town) {
+      if (towns.has(town)) return [town];
+      if (!town) return [];
+      const hits = [];
+      for (const t of towns) {
+        if (!t) continue;
+        const [longer, shorter] = t.length > town.length ? [t, town] : [town, t];
+        if (longer.startsWith(shorter) && !longer.slice(shorter.length).includes("丁目")) hits.push(t);
+      }
+      return hits;
+    }
+    // ── LEGACY_NORM END ──
+
+    const LEGACY_LABEL = { got: "取得済み", old: "再取得目安", none: "", fail: "照合できず" };
+    // ピン配列 → Map(pinId → 列の文字列) と件数。読込に失敗しても例外は投げず「照合できず」にする（出力は止めない）。
+    // 判定：完全一致（最新送付日から3年以内＝取得済み／3年超＝再取得目安）→ 親番一致・枝番違い＝要確認 → 一致なし＝空欄。
+    //       親番±2 は偶然一致が多いので使わない。地番が数字でない等は「照合不可（…）」。
+    // 表示：取得済み（YYYY/MM/DD送付・No.XXXXXXX）／再取得目安（…・No.…）／要確認（枝番違い・No.XXXXXXX：相手の地番）
+    //       No.＝冊子の物件No.（bookletIds）。複数あれば「No.XXXXXXX 他1件」。相手の地番は3筆まで「・」で並べ、超えたら「…」。
+    async function legacyMatchPins(pins) {
+      const out = new Map();
+      const cnt = { 取得済み: 0, 再取得目安: 0, 要確認: 0, 照合不可: 0, 照合できず: 0, 空欄: 0 };
+      const ymd = s => s.replace(/-/g, "/");
+      const noStr = ds => {
+        const ids = [...new Set(ds.flatMap(d => d.bookletIds || []))].sort();
+        return ids.length ? `No.${ids[0]}${ids.length > 1 ? ` 他${ids.length - 1}件` : ""}` : "";
+      };
+      const today = jstYmd(new Date().toISOString());
+      const work = [];   // {p, code, cands:[town], cb}
+      pins.forEach(p => {
+        const r = legacyPinParts(p.address, p.chiban, p.areaCode, p.areaName);
+        if (!r.ok) { out.set(p.id, `照合不可（${r.why}）`); cnt.照合不可++; }
+        else work.push({ p, ...r });
+      });
+      const chunk = (xs, n) => { const o = []; for (let i = 0; i < xs.length; i += n) o.push(xs.slice(i, i + n)); return o; };
+      try {
+        // 1) 市区町村ごとの町名一覧（legacy_towns）。冊子に無い市区町村は doc が無い＝候補なし。
+        const codes = [...new Set(work.map(w => w.code))];
+        const townsByCode = new Map();
+        await Promise.all(codes.map(async c => {
+          const s = await getDoc(doc(db, "legacy_towns", c));
+          townsByCode.set(c, new Set(s.exists() ? (s.data().towns || []) : []));
+        }));
+        work.forEach(w => { w.cands = legacyFindTowns(townsByCode.get(w.code), w.town); });
+        // 2) 完全一致：doc ID を 30 件ずつ in で引く
+        const ids = [...new Set(work.flatMap(w => w.cands.map(t => legacyKeyId(w.code, t, w.cb))))];
+        const hit = new Map();
+        await Promise.all(chunk(ids, 30).map(async ids30 => {
+          const qs = await getDocs(query(collection(db, "legacy_keys"), where(documentId(), "in", ids30)));
+          qs.forEach(d => hit.set(d.id, d.data()));
+        }));
+        // 3) 完全一致しなかったものだけ、親番キーで枝番違いを探す
+        const rest = work.filter(w => !w.cands.some(t => hit.has(legacyKeyId(w.code, t, w.cb))));
+        const oyaKeys = [...new Set(rest.flatMap(w => w.cands.map(t => legacyOyaKey(w.code, t, w.cb))))];
+        const oyaHit = new Map();   // oyaKey → [同じ親番の冊子 doc]
+        await Promise.all(chunk(oyaKeys, 30).map(async k30 => {
+          const qs = await getDocs(query(collection(db, "legacy_keys"), where("oyaKey", "in", k30)));
+          qs.forEach(d => { const x = d.data(); if (!oyaHit.has(x.oyaKey)) oyaHit.set(x.oyaKey, []); oyaHit.get(x.oyaKey).push(x); });
+        }));
+        work.forEach(w => {
+          const exact = w.cands.map(t => hit.get(legacyKeyId(w.code, t, w.cb))).filter(Boolean);
+          if (exact.length) {
+            const latest = exact.map(d => d.latest).sort().pop();     // 複数町名で当たったら最新の送付日を採る
+            const [y, m, d] = latest.split("-");
+            const old = `${+y + 3}-${m}-${d}` < today;               // 最新送付日から3年超
+            const no = noStr(exact);
+            out.set(w.p.id, `${old ? LEGACY_LABEL.old : LEGACY_LABEL.got}（${ymd(latest)}送付${no ? "・" + no : ""}）`);
+            cnt[old ? "再取得目安" : "取得済み"]++;
+          } else if (w.cands.some(t => oyaHit.has(legacyOyaKey(w.code, t, w.cb)))) {
+            const partners = w.cands.flatMap(t => oyaHit.get(legacyOyaKey(w.code, t, w.cb)) || []);
+            const cbs = [...new Set(partners.map(d => d.chiban))].sort((a, b) => a.localeCompare(b, "ja", { numeric: true }));
+            const cbStr = cbs.slice(0, 3).join("・") + (cbs.length > 3 ? "…" : "");
+            const no = noStr(partners);
+            out.set(w.p.id, `要確認（枝番違い${no ? "・" + no : ""}：${cbStr}）`); cnt.要確認++;
+          } else {
+            out.set(w.p.id, LEGACY_LABEL.none); cnt.空欄++;
+          }
+        });
+      } catch (e) {
+        console.warn("[冊子照合] 読込に失敗", e);
+        work.forEach(w => { out.set(w.p.id, LEGACY_LABEL.fail); cnt.照合できず++; });
+      }
+      return { out, cnt };
+    }
+
     window.exportExcel = async () => {
       // 対象判定はチェック基点（出力・取消・削除で共通の考え方）。
       //  チェックあり → チェックした案件のみ出力／チェックなし → 表示中(filtered)全体を出力（普段の運用）。
@@ -4359,9 +4522,11 @@
         return;
       }
       if (typeof XLSX === "undefined") { showToast("Excelライブラリの読込に失敗しました", "error"); return; }
-      // 列順: No/所在地/住居表記/地番/レ/ステータス/調査員メモ/事務員メモ/発見日/担当者/緯度/経度/拠点
+      // 列順: No/所在地/住居表記/地番/レ/ステータス/調査員メモ/事務員メモ/発見日/担当者/緯度/経度/拠点/冊子照合
       // （メモは2系統：調査員memo=現地メモ／事務員adminMemo。レ＝REINS確認用の空白列は維持）
-      const header = ["No","所在地","住居表記","地番","レ","ステータス","調査員メモ","事務員メモ","発見日","担当者","緯度","経度","拠点"];
+      // 冊子照合は既存13列の後ろに足す（既存列の位置・中身は変えない）。照合に失敗しても出力は止めない。
+      const { out: legacyCol, cnt: legacyCnt } = await legacyMatchPins(pins);
+      const header = ["No","所在地","住居表記","地番","レ","ステータス","調査員メモ","事務員メモ","発見日","担当者","緯度","経度","拠点","冊子照合"];
       const aoa = [header];
       pins.forEach((p) => {
         const [town, banchi] = splitAddress(p.address);
@@ -4379,6 +4544,7 @@
           p.lat ?? "",         // 緯度
           p.lng ?? "",         // 経度
           p.branch || "",      // 拠点
+          legacyCol.get(p.id) || "", // 冊子照合
         ]);
       });
       const ws = XLSX.utils.aoa_to_sheet(aoa);
@@ -4394,7 +4560,7 @@
       // 列幅（実務で見やすい既定）
       ws["!cols"] = [
         { wch: 6 }, { wch: 28 }, { wch: 12 }, { wch: 12 }, { wch: 4 }, { wch: 8 },
-        { wch: 24 }, { wch: 24 }, { wch: 12 }, { wch: 10 }, { wch: 11 }, { wch: 11 }, { wch: 8 },
+        { wch: 24 }, { wch: 24 }, { wch: 12 }, { wch: 10 }, { wch: 11 }, { wch: 11 }, { wch: 8 }, { wch: 40 },
       ];
       const wb = XLSX.utils.book_new();
       XLSX.utils.book_append_sheet(wb, ws, "空家マップ");
@@ -4407,7 +4573,11 @@
       await Promise.all(
         pins.map(p => updateDoc(doc(db, "pins", p.id), { exportedAt, exportedBy }).catch(()=>{}))
       );
-      showToast(`Excelを出力しました（${pins.length}件・出力済みに記録${zonedNote}）`);
+      const lc = legacyCnt;
+      const legacyLine = `冊子照合：取得済み ${lc.取得済み}／再取得目安 ${lc.再取得目安}／要確認 ${lc.要確認}／照合不可 ${lc.照合不可}／照合できず ${lc.照合できず}／空欄 ${lc.空欄}`;
+      console.info("[Excel出力]", legacyLine);
+      showToast(`Excelを出力しました（${pins.length}件・出力済みに記録${zonedNote}）　${legacyLine}`,
+                lc.照合できず ? "warn" : "ok", 10000);
     };
 
     // ===== EXCEL出力済みの取消（未出力に戻す）=====
@@ -5014,11 +5184,13 @@
     };
 
     // ===== TOAST =====
-    function showToast(msg, type = "ok") {
+    let toastTimer = null;
+    function showToast(msg, type = "ok", ms = 2500) {
       const t = document.getElementById("toast");
       t.textContent = msg; t.className = "toast " + type;
       t.style.opacity = "1";
-      setTimeout(() => { t.style.opacity = "0"; }, 2500);
+      clearTimeout(toastTimer);   // 長めに出すトースト（Excel出力の照合件数）が前のタイマーで早く消えないように
+      toastTimer = setTimeout(() => { t.style.opacity = "0"; }, ms);
     }
 
     window.addEventListener("keydown", e => {
