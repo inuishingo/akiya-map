@@ -378,7 +378,7 @@
     function buildJumpList() {
       const byKey = {};   // key -> { id, t, lat, lng, address, createdAt }
       lastPinDocs.forEach(({ id, data }) => {
-        if (pinBranch(data) !== myBranch) return;   // 「続きへ」は自店の履歴だけ（地図のピン表示は全店共有のまま）
+        if (pinBranch(data) !== myBranch) return;   // 「続きへ」は自店の履歴だけ（購読も自店だけだが、念のため残す）
         if (data.lat == null || data.lng == null) return;   // ジャンプ先が定まらない
         const key = data.areaCode;   // areaCode(JIS5桁)で市区をまとめる（旧cityWardKey廃止）
         if (!key) return;
@@ -436,13 +436,10 @@
       return staffNameMap[email] || email || "–";
     }
     // ===== 店舗判定（メールルールに一本化）=====
-    // scope=見えるピン範囲・branch=新規ピンの所属。「kyoto含む→京都／@housemarket.com(kyoto無)→全店／それ以外→名古屋」。
+    // 見えるピン（購読）も新規ピンの branch も、この拠点に揃える。「kyoto含む→京都／それ以外→名古屋」。
+    // 全店アカウント(@housemarket.com)も現場アプリでは名古屋だけ（admin.html の地図も自店だけ。全拠点が見られるのは調査集計だけ）。
     function branchOfEmail(email){
       return String(email||"").toLowerCase().includes("kyoto") ? "京都" : "名古屋";
-    }
-    function isAllStore(email){
-      const e = String(email||"").toLowerCase();
-      return !e.includes("kyoto") && e.endsWith("@housemarket.com");
     }
     // ログイン者の所属店（新規ピン/グリッドのbranchに使う）。メールで決定＝全店アカウントは名古屋拠点扱い。
     async function loadMyBranch(email) {
@@ -588,6 +585,7 @@
       } else {
         // ログアウト：購読解除＋マーカー消去（再ログイン時の多重購読・残像を防ぐ）
         if (pinsUnsub) { pinsUnsub(); pinsUnsub = null; }
+        setPinLoading(null);   // 読み込み中の表示を残さない
         if (roundsUnsub) { roundsUnsub(); roundsUnsub = null; }
         if (zonesUnsub) { zonesUnsub(); zonesUnsub = null; }
         excludeZones = [];
@@ -965,7 +963,7 @@
               attachCompassToggle();          // 右上コンパス＝進行方向↑のON/OFF（初期表示の反映もこの中）
 
               listenPins();
-              listenExcludeZones();   // 除外エリア（自店。全店アカウントは全拠点）
+              listenExcludeZones();   // 除外エリア（自店のみ）
               loadSurveyGrids();   // 調査済みマスを先読み（gridMode ON時に即描画できるように）
             },
             function() {
@@ -1063,7 +1061,8 @@
       lastPinDocs.forEach(p => { if (shouldRenderPin(p.data, vb)) ids.push(p.id); });
       const over = ids.length > MAX_VISIBLE_PINS;
       const notice = document.getElementById("pinLimitNotice");
-      if (notice) notice.style.display = over ? "block" : "none";
+      // 読み込み中の表示と同じ場所なので、読み込み中は出さない（読み込み中を消した直後の描き直しで出る）
+      if (notice) notice.style.display = (over && !pinLoading) ? "block" : "none";
       return new Set(over ? ids.filter(id => justSavedIds.has(id)) : ids);
     }
     // 可視範囲の変化に追従して描画を差分更新（範囲内で未描画は追加／対象外は marker＋ラベルごと除去）。
@@ -1581,27 +1580,66 @@
     function zoneOnIdle() {
       if (map && excludeZones.length && zoneViewKey(zonesInView(viewBounds())) !== zoneDrawnKey) renderZones();
     }
-    // 自店に絞る（全店アカウントのみ全拠点＝ピンと同じ）。rules 側も同じ拠点しか読ませない。
+    // 自店に絞る（全アカウント共通＝ピンと同じ）。rules 側も同じ拠点しか読ませない。
     // rules 未deploy・読取NG のときは表示しないだけ（ピンの購読や打刻は巻き込まない）。
     function listenExcludeZones() {
       if (!map) return;
       if (zonesUnsub) zonesUnsub();
-      const base = collection(db, "excludeZones");
-      const src = isAllStore(currentUser && currentUser.email) ? base : query(base, where("branch", "==", myBranch));
+      const src = query(collection(db, "excludeZones"), where("branch", "==", myBranch));
       zonesUnsub = onSnapshot(src,
         snap => { excludeZones = snap.docs.map(d => ({ id: d.id, ...d.data() })); renderZones(); },
         err => { console.warn("excludeZones 購読不可（rules未反映の可能性）", err); excludeZones = []; renderZones(); }
       );
     }
 
-    // ===== LISTEN PINS（第二便：自店のピンだけ購読。全店アカウント(@housemarket.com)のみ全件）=====
+    // ===== ピンの読み込み中表示 =====
+    // 最初の結果がサーバーから届くまで「ピンを読み込み中…」を出す（タップ透過＝地図操作・ピン登録は妨げない）。
+    // 30秒を超えたら「通信に時間がかかっています」に変える。オフライン・購読エラー・ログアウトでは消す（出しっぱなしにしない）。
+    let pinLoading = false, pinLoadTimer = null, pinsFromServer = false, pinsErrored = false;
+    function setPinLoading(state) {   // "loading" | "slow" | null
+      pinLoading = !!state;
+      clearTimeout(pinLoadTimer); pinLoadTimer = null;
+      const el = document.getElementById("pinLoadNotice");
+      if (el) {
+        el.textContent = state === "slow" ? "通信に時間がかかっています" : "ピンを読み込み中…";
+        el.style.display = state ? "block" : "none";
+      }
+      // 同じ場所の「非表示中」は読み込み中の間は消す（消した後の描き直しで判定し直す）
+      const lim = document.getElementById("pinLimitNotice");
+      if (state && lim) lim.style.display = "none";
+      if (state === "loading") pinLoadTimer = setTimeout(() => setPinLoading("slow"), 30000);
+    }
+    // 読み込み中を購読の外で消したとき用：「非表示中」の判定をやり直す（同じ場所なので読み込み中は出していない）
+    function clearPinLoadingAndRecheck() {
+      if (!pinLoading) return;
+      setPinLoading(null);
+      relayoutVisiblePins();
+    }
+    window.addEventListener("offline", clearPinLoadingAndRecheck);
+    // サーバーから届く前に再接続したら出し直す。購読がエラーで止まった後は出さない（消える契機が無くなるため。再ログインで張り直す）
+    window.addEventListener("online", () => { if (pinsUnsub && !pinsFromServer && !pinsErrored) setPinLoading("loading"); });
+
+    // ===== LISTEN PINS（自店のピンだけ購読。全店アカウントも myBranch＝名古屋）=====
     function listenPins() {
       if (!map) return;
       if (pinsUnsub) pinsUnsub();   // 多重購読防止：既存リスナーを解除してから張り直す
-      const base = collection(db, "pins");
-      // 自店に絞る（全店アカウントのみ全件）。myBranchはloadMyBranchで確定済み。
-      const src = isAllStore(currentUser && currentUser.email) ? base : query(base, where("branch", "==", myBranch));
-      pinsUnsub = onSnapshot(src, snap => {
+      // 自店に絞る（全アカウント共通）。myBranchはloadMyBranchで確定済み。branch 空・欠落のピンは0件（2026-12-08 本番で確認）。
+      const src = query(collection(db, "pins"), where("branch", "==", myBranch));
+      pinsFromServer = false;
+      pinsErrored = false;
+      let gotFirst = false;
+      setPinLoading(navigator.onLine ? "loading" : null);
+      // includeMetadataChanges：キャッシュ由来の結果の後に、中身が同じでも「サーバーから届いた」を受け取るため（0件の拠点でも消せる）。
+      // 中身が変わらない通知（docChanges 0件）は描き直さない。ただし読み込み中を消した回だけは通す（「非表示中」の判定のため）。
+      //   → ピン1本の保存：ローカル反映（added 1件）で1回描き直し、サーバー確定（metadata だけ）は return。従来と同じ1回。
+      pinsUnsub = onSnapshot(src, { includeMetadataChanges: true }, snap => {
+        let clearedNow = false;
+        if (!pinsFromServer) {
+          if (!snap.metadata.fromCache) { pinsFromServer = true; clearedNow = pinLoading; setPinLoading(null); }
+          else if (!navigator.onLine && pinLoading) { clearedNow = true; setPinLoading(null); }   // オフラインでキャッシュから返った＝待たせない
+        }
+        if (gotFirst && !clearedNow && snap.docChanges().length === 0) return;
+        gotFirst = true;
         // 担当者カラー・表示名はログイン時に1回読み済み（ここでは読まない）。
         lastPinDocs = snap.docs.map(d => ({ id:d.id, data:d.data() }));
         // 変更分は一旦消すだけ。描き直しは最後の relayoutVisiblePins でまとめて行う
@@ -1612,7 +1650,11 @@
         relayoutVisiblePins();
         renderJumpList();     // 「続きへ」ドロップダウンを最新ピンで再構築
 
-      }, e => { /* オフライン/権限エラーは無視（再オンライン・再ログインで復帰） */ });
+      }, e => {
+        // オフライン/権限エラーは無視（再ログインで復帰）。購読は止まるので、読み込み中は消して online でも出し直さない。
+        pinsErrored = true;
+        clearPinLoadingAndRecheck();
+      });
     }
 
     function removePinMarker(id) {
@@ -3216,6 +3258,12 @@
       background: rgba(31,41,55,.88); color: #e5e7eb; font-size: 11px; font-weight: 700;
       padding: 4px 12px; border-radius: 14px; z-index: 200; pointer-events: none; white-space: nowrap;
     }
+    /* ピンの読み込み中表示（.pin-limit-notice と同じ場所・同じ見た目。読み込み中は非表示中を出さないので重ならない） */
+    .pin-load-notice {
+      display: none; position: fixed; top: 172px; left: 50%; transform: translateX(-50%);
+      background: rgba(31,41,55,.88); color: #e5e7eb; font-size: 11px; font-weight: 700;
+      padding: 4px 12px; border-radius: 14px; z-index: 200; pointer-events: none; white-space: nowrap;
+    }
 
     #pinModal {
       display: none; position: fixed; inset: 0; z-index: 300;
@@ -3343,6 +3391,7 @@
   <div class="youto-banner" id="youtoBanner">🏠 用途地域モード：地図タップで用途地域の属性表示（ピン追加は一時停止中）</div>
   <div class="youto-info" id="youtoInfo" style="display:none"></div>
   <div class="pin-limit-notice" id="pinLimitNotice">ピンが多いため非表示中（拡大すると表示）</div>
+  <div class="pin-load-notice" id="pinLoadNotice">ピンを読み込み中…</div>
   <button class="past-btn" id="pastBtn" onclick="togglePastRounds()" title="過去周回ピンの表示（既定OFF）">旧</button>
   <!-- 市区町村界の赤線表示。既定OFF・セッション内のみ（記憶しない） -->
   <button class="area-btn" id="areaBtn" onclick="toggleAreaBorders()" title="市区町村の境界を赤線で表示">境</button>
