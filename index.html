@@ -1013,7 +1013,6 @@
     };
     const YOUTO_FALLBACK = "#9CA3AF";   // 未知コードは灰色
 
-    const ZOOM_READABLE = 20;  // ピン選択時に寄せる閾値ズーム（admin と統一）
     let youtoWidget = null, youtoRedrawing = false, youtoRedrawQueued = false;
 
     function layerBBoxArr(){ const b=map.getLatLngBounds(); const sw=map.latlngToWebMercator(b.getSouthWest()); const ne=map.latlngToWebMercator(b.getNorthEast()); return [sw[0],sw[1],ne[0],ne[1]]; }
@@ -1647,10 +1646,9 @@
       marker.pinId = id;
       marker.pinData = data;
       marker.addEventListener("click", function() {
-        // 引いてたら閾値まで寄せ、寄ってたら維持（admin同ロジック）。現地で地番が読める倍率へ。
-        const tz = Math.max(map.getZoom(), ZOOM_READABLE);
-        map.setCenter(new ZDC.LatLng(data.lat, data.lng));
-        if (tz !== map.getZoom()) map.setZoom(tz);
+        // 現場アプリでは、ピンをタップしても地図の倍率・中心を変えない。
+        // （以前は ZOOM_READABLE=20 まで寄せていたが、閉じても戻らず、登録・削除の後に倍率が変わって使いづらかった。
+        //   事務所の admin.html は、地番を読むために寄せる動きのまま）
         openEditModal(id, data, marker);
       });
       map.addWidget(marker);
