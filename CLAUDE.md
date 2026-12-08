@@ -105,7 +105,7 @@ Deployment is via the GitHub repo `inuishingo/akiya-map` (static hosting). Commi
 
 ```
 firebase deploy --only functions:youto     # 単体デプロイ（他を消さない）
-firebase deploy --only functions           # 全関数（※当面使用禁止：areaPolygon が本番キーに繋がるため。下記「ZENRIN 検証／本番の切替」参照）
+firebase deploy --only functions           # 全関数（※使わない：関数は必ず名指しで deploy する。意図しない関数まで上がる・ローカルに無い関数が消えるため）
 ```
 
 **APIキーは Secret Manager に置く。コードに書かない**（このリポジトリは Public）:
@@ -135,15 +135,15 @@ firebase functions:secrets:set REINFOLIB_KEY   # 不動産情報ライブラリ�
   → **必ず「secrets:set（登録）→ 設定を prod に変更 → deploy」の順**。登録前に prod にして deploy しないこと。
 
 **本番切替（2026-12 実施済み）**：キー共用のため `ZENRIN_PROD_KEY` だけ登録 → `ZENRIN_ENV = "prod"` → 乾が deploy。
-deploy：`firebase deploy --only functions:zenrin --project housemarket-map`（関数の削除確認が出たら No）
+deploy：`firebase deploy --only functions:zenrin,functions:areaPolygon --project housemarket-map`（関数の削除確認が出たら No）
 
-> ⚠️ **`areaPolygon` は認証を付けるまで deploy しない**（名指しなしの `--only functions` も不可）。
-> `areaPolygon` にはログイン確認（`requireFirebaseUser`）が無く、ソース上は `ZENRIN_ENV` を共用しているため、
-> deploy すると本番キーに繋がり、未ログインの第三者が有料契約を使えてしまう。現在は検証環境に繋がった旧版のまま稼働している。
+> `areaPolygon` は**管理者認証あり**（`requireFirebaseAdmin`：IDトークン無し・無効→401／`admins/{uid}` 無し→403。
+> 通らなければ ZENRIN へは投げない）。`zenrin` と同じく `ZENRIN_ENV` を共用するので、deploy すると同じ接続先に繋がる。
+> admin.html の3か所（大字の件数確認・大字の取込・市区町村界の取込）は `zenrinAuthHeaders()` を付けて呼ぶ。
 
 **切り戻し（不具合時・乾が実行）**
 1. `ZENRIN_ENV = "test"` に戻す
-2. deploy：`firebase deploy --only functions:zenrin --project housemarket-map`
+2. deploy：`firebase deploy --only functions:zenrin,functions:areaPolygon --project housemarket-map`
 ※ 検証用 Secret `ZENRIN_KEY` は切り戻し用に消さずに残す。
 
 **後で JS用キーを分ける場合**：`firebase functions:secrets:set ZENRIN_PROD_JS_KEY` → `ZENRIN_PROD_JS_KEY_SET = true` → 上と同じコマンドで deploy。

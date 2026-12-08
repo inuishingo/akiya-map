@@ -2880,7 +2880,7 @@
       resetAreaPolyPreview();
       prog.textContent = "件数を確認中…";
       try {
-        const res = await fetch(`${AREAPOLY_API}?cityCode=${cityCode}&count=1`);
+        const res = await fetch(`${AREAPOLY_API}?cityCode=${cityCode}&count=1`, { headers: await zenrinAuthHeaders() });
         const j = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(j.error || `HTTP ${res.status}`);
         const hit = Number(j.hit || 0);
@@ -2946,7 +2946,7 @@
         const estSec = Math.max(5, Math.round(plan.hit * 0.057));
         prog.textContent = `ゼンリンから取得中…（${plan.hit}件・目安 約${estSec}秒）`;
         const t0 = Date.now();
-        const res = await fetch(`${AREAPOLY_API}?cityCode=${plan.cityCode}`);
+        const res = await fetch(`${AREAPOLY_API}?cityCode=${plan.cityCode}`, { headers: await zenrinAuthHeaders() });
         const j = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(j.error || `HTTP ${res.status}`);
         const fetchMs = Date.now() - t0;
@@ -3278,7 +3278,7 @@
           const [code, name] = plan.todo[i];
           prog.textContent = `取得中… ${i + 1}/${plan.todo.length}　${name}`;
           try {
-            const res = await fetch(`${AREAPOLY_API}?cityCode=${code}&level=${SHK_LEVEL}`);
+            const res = await fetch(`${AREAPOLY_API}?cityCode=${code}&level=${SHK_LEVEL}`, { headers: await zenrinAuthHeaders() });
             const j = await res.json().catch(() => ({}));
             if (!res.ok || j.error) throw new Error(j.error || `HTTP ${res.status}`);
             const item = (j.item || [])[0];

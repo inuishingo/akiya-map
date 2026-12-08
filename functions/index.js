@@ -45,7 +45,9 @@ setGlobalOptions({ maxInstances: 10, region: "asia-northeast1" });
 //   ※ Secret は「登録済みのものだけ」を関数に紐付ける（未登録の Secret を紐付けると deploy が失敗するため）。
 //     test の間は ZENRIN_PROD_KEY が未登録でも deploy できる。
 //   ※ HTML 側には ZENRIN のホストもキーも書かない。地図ローダーの URL は zenrin?type=config で
-//     ログイン後にだけ受け取る（JS用キーのみ。Web用キーは絶対にブラウザへ返さない）。
+//     ログイン後にだけ受け取る。ローダーURLにはキーが入る＝ログイン済みのブラウザにはキーが渡る。
+//     本番はキー1本を JS/Web で共用（ZENRIN_PROD_JS_KEY_SET=false）しているため、Web用キーもブラウザに渡っている。
+//     「Web用キーはブラウザへ返さない」が成り立つのは、JS用を別キーにした（ZENRIN_PROD_JS_KEY_SET=true）ときだけ。
 // ═══════════════════════════════════════════════════════════════
 const ZENRIN_ENV = "prod";
 const ZENRIN_PROD_JS_KEY_SET = false;
@@ -107,6 +109,36 @@ async function requireFirebaseUser(req, res) {
   }
 }
 
+// Firebase ID トークン＋管理者（admins/{uid}）の確認。onRequest 用。
+// トークン無し・無効 → 401、admins に無い・読めない → 403（fail-closed。assertAdminCaller と同じ考え方）。
+// 失敗したら応答を返して false（呼び出し側は即 return し、上流へは投げない）。
+async function requireFirebaseAdmin(req, res) {
+  const m = (req.headers.authorization || "").match(/^Bearer\s+(.+)$/i);
+  if (!m) {
+    res.status(401).json({ error: "unauthenticated" });
+    return false;
+  }
+  let uid;
+  try {
+    uid = (await admin.auth().verifyIdToken(m[1])).uid;
+  } catch (e) {
+    res.status(401).json({ error: "invalid_token" });
+    return false;
+  }
+  let isAdmin = false;
+  try {
+    isAdmin = (await admin.firestore().doc(`admins/${uid}`).get()).exists;
+  } catch (e) {
+    console.error("admins check failed (onRequest)", { uid, message: e.message });
+    isAdmin = false;
+  }
+  if (!isAdmin) {
+    res.status(403).json({ error: "permission_denied" });
+    return false;
+  }
+  return true;
+}
+
 admin.initializeApp();
 
 const { createLineChatDmHandler } = require("./line-chat-dm");
@@ -145,7 +177,8 @@ exports.zenrin = onRequest({ cors: true, secrets: ZENRIN_SECRETS }, async (req, 
   const { type, lat, lon, address, word } = req.query;
   const BASE = ZENRIN_WEB_BASE;
 
-  // ---- config：地図ローダーURL（JS用キーのみ。Web用キーは返さない）----
+  // ---- config：地図ローダーURL（キー入り）。本番はキー共用のため Web用キーと同じものが渡る ----
+  //      （Web用キーを返さないのは ZENRIN_PROD_JS_KEY_SET=true のときだけ）
   if (type === "config") {
     res.set("Cache-Control", "no-store");
     res.status(200).json({
@@ -288,6 +321,7 @@ exports.zenrin = onRequest({ cors: true, secrets: ZENRIN_SECRETS }, async (req, 
 //   GET ?cityCode=23114              その市区町村の大字(OAZ)を「行政界ポリゴン付き」で返す
 //   GET ?cityCode=23114&level=SHK    その市区町村そのものの面を返す（1件。E-2a' の市区境用）
 //   GET ?cityCode=23114&count=1      件数だけ返す（ポリゴンなし＝軽い。取込前のdry-run表示用）
+//   ※ 管理者のみ（Authorization: Bearer <IDトークン>）。トークン無し・無効→401／admins に無い→403
 //
 //   ZENRIN 住所検索API の address_code 前方一致(code_match_type=2)で JIS5桁配下を丸ごと引く。
 //   word 検索と違い曖昧一致が構造的に起きない（word だと無関係な語でも別県を返す実績あり）。
@@ -305,6 +339,8 @@ exports.zenrin = onRequest({ cors: true, secrets: ZENRIN_SECRETS }, async (req, 
 exports.areaPolygon = onRequest(
   { cors: true, secrets: ZENRIN_SECRETS, timeoutSeconds: 300, memory: "512MiB" },
   async (req, res) => {
+    // 管理者確認が先。ここを通らない限り ZENRIN へは一切リクエストしない（有料契約の第三者利用を防ぐ）。
+    if (!(await requireFirebaseAdmin(req, res))) return;
     const cityCode = String(req.query.cityCode || "");
     const countOnly = req.query.count === "1";
     // 取得する住所レベル。OAZ=大字（E-1）／SHK=市区町村そのもの（E-2a'）。
