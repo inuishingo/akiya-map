@@ -47,7 +47,7 @@ setGlobalOptions({ maxInstances: 10, region: "asia-northeast1" });
 //   ※ HTML 側には ZENRIN のホストもキーも書かない。地図ローダーの URL は zenrin?type=config で
 //     ログイン後にだけ受け取る（JS用キーのみ。Web用キーは絶対にブラウザへ返さない）。
 // ═══════════════════════════════════════════════════════════════
-const ZENRIN_ENV = "test";
+const ZENRIN_ENV = "prod";
 const ZENRIN_PROD_JS_KEY_SET = false;
 const ZENRIN_HOSTS = {
   test: { web: "https://test-web.zmaps-api.com", js: "https://test-js.zmaps-api.com" },

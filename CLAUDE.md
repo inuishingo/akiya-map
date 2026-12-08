@@ -9,15 +9,18 @@ A mobile-first web app for field surveying of vacant houses (空家マップ) in
 ## プロジェクトの背景・運用方針
 
 - **拠点展開とSaaS化**: 名古屋店発のシステム。将来は京都・大阪・神戸を加えた**4拠点展開**、さらに**SaaS化**を見据えている。現状ハードコードされている `branch: "名古屋"` や単一の `pins` コレクション設計は、いずれ複数拠点・複数テナントを前提とした構造へ拡張する必要がある点を意識すること。
-- **ZENRIN Maps API の本契約移行中**: 現在ソース内で使っているのは**検証環境**のキー（`test-js.zmaps-api.com` / `test-web.zmaps-api.com`）。**本契約申請**へ移行中で、本番では**地番検索・住宅地図・用途地域**の利用を想定している。エンドポイントとキーは本番移行時に差し替わる前提で扱う。
-- **APIプロキシは `functions/` にある**: `index.html` が叩く `zenrin` プロキシ（`zenrin-ptddjpvgeq-an.a.run.app`）と、用途地域用の `youto` プロキシは、**このリポジトリの `functions/` で管理している**（2026-07-14 に別管理から移管）。APIキーは Secret Manager（`ZENRIN_KEY` / `REINFOLIB_KEY`）に置き、コードには絶対に書かない（**このリポジトリは Public**）。
+- **ZENRIN Maps API は本契約で本番稼働中（2026-12-01〜）**: 接続先は本番（`js.zmaps-api.com` / `web.zmaps-api.com`）。
+  用途は**地番検索・住宅地図・地番図（ブルーマップ）の重ね表示**。用途地域は ZENRIN の契約対象外で、不動産情報ライブラリ（`youto` プロキシ）から取得する。
+  本番の対象エリアは **愛知・岐阜・三重・京都・滋賀・奈良**。**大阪・兵庫は対象外**（地図・地番が出なくても不具合ではない）。
+  接続先の切替は `functions/index.js` の `ZENRIN_ENV` 1か所（下記「ZENRIN 検証／本番の切替」）。
+- **APIプロキシは `functions/` にある**: `index.html` が叩く `zenrin` プロキシ（`zenrin-ptddjpvgeq-an.a.run.app`）と、用途地域用の `youto` プロキシは、**このリポジトリの `functions/` で管理している**（2026-07-14 に別管理から移管）。APIキーは Secret Manager（本番 `ZENRIN_PROD_KEY`／切り戻し用の検証 `ZENRIN_KEY`／`REINFOLIB_KEY`）に置き、コードには絶対に書かない（**このリポジトリは Public**）。
 - **コード提示の形式**: ユーザーはコード編集を**メモ帳や GitHub の Edit 画面での全文差し替え**で反映することを好む。変更を提示する際は差分パッチ（一部のみ）ではなく、**ファイル全文（置換後の完成形）**で提示すること。
 
 ## Architecture
 
 There is **no build system, no framework, no package manager, and no test suite**. Each page is a single self-contained `.html` file with all JavaScript (ES modules, loaded inline) and CSS embedded. Dependencies are loaded from CDNs at runtime:
 
-- **ZENRIN Maps JavaScript API** (`zma_loader.js`) — the map engine. The global is `ZMALoader`; map primitives live under the `ZDC.*` namespace (`ZDC.Map`, `ZDC.LatLng`, `ZDC.Marker`, `ZDC.ZoomButton`, `ZDC.ScaleBar`). Maps are created via `ZMALoader.setOnLoad(cb)`, which is the mandatory entry point before any `ZDC` use. **Note: the API key in the source is a ZENRIN _test_ environment key** (`test-js.zmaps-api.com`), referer-authenticated.
+- **ZENRIN Maps JavaScript API** (`zma_loader.js`) — the map engine. The global is `ZMALoader`; map primitives live under the `ZDC.*` namespace (`ZDC.Map`, `ZDC.LatLng`, `ZDC.Marker`, `ZDC.ZoomButton`, `ZDC.ScaleBar`). Maps are created via `ZMALoader.setOnLoad(cb)`, which is the mandatory entry point before any `ZDC` use. The loader URL (with the key) is NOT in the HTML: it is fetched after login from the `zenrin` proxy (`?type=config`). Production endpoint `js.zmaps-api.com`, referer-authenticated.
 - **Firebase v10.12.0** (modular SDK, imported directly from `gstatic.com`) — Auth (email/password) and Firestore. Project: `housemarket-map`. The `firebaseConfig` block is duplicated in each app page.
 
 ### Pages
@@ -102,7 +105,7 @@ Deployment is via the GitHub repo `inuishingo/akiya-map` (static hosting). Commi
 
 ```
 firebase deploy --only functions:youto     # 単体デプロイ（他を消さない）
-firebase deploy --only functions           # zenrin + youto の両方（削除確認が出たら止める）
+firebase deploy --only functions           # 全関数（※当面使用禁止：areaPolygon が本番キーに繋がるため。下記「ZENRIN 検証／本番の切替」参照）
 ```
 
 **APIキーは Secret Manager に置く。コードに書かない**（このリポジトリは Public）:
@@ -117,7 +120,12 @@ firebase functions:secrets:set REINFOLIB_KEY   # 不動産情報ライブラリ�
 ### ZENRIN 検証／本番の切替（2026-11 実装）
 
 - 接続先とキーの選択は `functions/index.js` 先頭の設定ブロック（`ZENRIN_ENV` / `ZENRIN_PROD_JS_KEY_SET`）**1か所だけ**で決まる。HTML に ZENRIN のホスト・キーは書かない。
-- 地図ローダーURL（JS用キー入り）はログイン後に `zenrin?type=config` で受け取る。Web用キーはブラウザへ返さない。地番図（bluemap）・住所検索も `zenrin` プロキシ経由（`type=bluemap` / `type=addr`）。
+- 地図ローダーURL（キー入り）はログイン後に `zenrin?type=config` で受け取る。地番図（bluemap）・住所検索も `zenrin` プロキシ経由（`type=bluemap` / `type=addr`）。
+- **本番のキーは1本で、JS用・Web用を共用している**（本番コンソールのチャネルは「一般チャネル」1つ・`ZENRIN_PROD_JS_KEY_SET = false`）。
+  このため、**ログイン済みのブラウザには type=config 経由でこのキーが渡る**。リファラ認証はかけているが、リファラは偽装できるため防御は限定的。本番コンソールの「利用PV数確認」で不自然な増加がないかを見る。
+  「Web用キーはブラウザへ返さない」は、JS用を別キーにした（`ZENRIN_PROD_JS_KEY_SET = true`）場合だけ成り立つ。
+- 本番コンソールのリファラは **末尾スラッシュあり** で登録：`https://inuishingo.github.io/`（常時）。
+  localhost で確認するときだけ `http://localhost:8000/` を足し、終わったら外す。
 - `zenrin` は全 type で Firebase ID トークン必須（無効なら 401、ZENRIN へは投げない）。
 - **Functions を先に deploy してから HTML を push する**（HTML は新しい type を前提にしているため逆順だと地図が出ない）。
 - deploy 前の localhost 確認：`index.html?zenrinEmu=1`（zenrin だけエミュレータ）／`admin.html?emu=1`（docs/local-dev.md）。
@@ -126,13 +134,19 @@ firebase functions:secrets:set REINFOLIB_KEY   # 不動産情報ライブラリ�
   未登録の Secret を宣言すると deploy が「Enter a value for ...」で止まるため（2026-11-27 に発生）。
   → **必ず「secrets:set（登録）→ 設定を prod に変更 → deploy」の順**。登録前に prod にして deploy しないこと。
 
-**本番切替手順（2026-12-01 以降・乾が実行）**
+**本番切替（2026-12 実施済み）**：キー共用のため `ZENRIN_PROD_KEY` だけ登録 → `ZENRIN_ENV = "prod"` → 乾が deploy。
+deploy：`firebase deploy --only functions:zenrin --project housemarket-map`（関数の削除確認が出たら No）
 
-1. 本番コンソールで JS用・Web用のキーを分けて発行できるか確認する。分けられたら `firebase functions:secrets:set ZENRIN_PROD_JS_KEY` で登録し、`ZENRIN_PROD_JS_KEY_SET = true` にする
-2. 本番キーを登録：`firebase functions:secrets:set ZENRIN_PROD_KEY`
-3. 登録が済んでから `ZENRIN_ENV = "prod"` に変えて deploy：`firebase deploy --only functions:zenrin,functions:areaPolygon`
-4. 確認：ZENRIN 本番コンソールのリファラに `http://localhost:8000` を**確認中だけ**追加し、地図・住所検索・地番（愛知・京都で1件ずつ）を確かめたら**外す**。`https://inuishingo.github.io` は常時登録
-5. 戻すとき：`ZENRIN_ENV = "test"` に戻して同じコマンドで deploy
+> ⚠️ **`areaPolygon` は認証を付けるまで deploy しない**（名指しなしの `--only functions` も不可）。
+> `areaPolygon` にはログイン確認（`requireFirebaseUser`）が無く、ソース上は `ZENRIN_ENV` を共用しているため、
+> deploy すると本番キーに繋がり、未ログインの第三者が有料契約を使えてしまう。現在は検証環境に繋がった旧版のまま稼働している。
+
+**切り戻し（不具合時・乾が実行）**
+1. `ZENRIN_ENV = "test"` に戻す
+2. deploy：`firebase deploy --only functions:zenrin --project housemarket-map`
+※ 検証用 Secret `ZENRIN_KEY` は切り戻し用に消さずに残す。
+
+**後で JS用キーを分ける場合**：`firebase functions:secrets:set ZENRIN_PROD_JS_KEY` → `ZENRIN_PROD_JS_KEY_SET = true` → 上と同じコマンドで deploy。
 
 ## 【未実装・要件メモ】グリッド アーカイブ機能
 
