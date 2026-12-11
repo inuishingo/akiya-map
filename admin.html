@@ -1424,18 +1424,36 @@
       const lats = c.map(p => p.lat), lngs = c.map(p => p.lng);
       return { s: Math.min(...lats), n: Math.max(...lats), w: Math.min(...lngs), e: Math.max(...lngs) };
     }
+    // 整えた頂点（zoneCoords）をエリアごとに1回だけ作って持つ。エリアの doc は受信のたびに作り直され、
+    // 途中で書き換えないので、持ったままで古くならない（以前は ピン×エリア の組ごとに filter し直していた＝
+    // 京都 3.1万件×913エリアで約4秒）。null（壊れた形）も「作成済み」として持つ。
+    function zoneRing(z) {
+      if (z._c === undefined) z._c = zoneCoords(z);
+      return z._c;
+    }
     // その地点を含む除外エリア（無ければ null）。bbox で先にふるい落とす（ピン数千件×エリア数で回すため）。
     function zoneAt(lat, lng) {
       for (const z of excludeZones) {
-        const c = zoneCoords(z); if (!c) continue;
+        const c = zoneRing(z); if (!c) continue;
         const bb = z._bb || (z._bb = zoneBBox(c));
         if (lat < bb.s || lat > bb.n || lng < bb.w || lng > bb.e) continue;
         if (zoneContains(lat, lng, c)) return z;
       }
       return null;
     }
+    // ピンごとの判定結果を覚えておく（id → {lat, lng, z}）。excludeZones が入れ替わったら（受信・ログアウト・
+    // 読込失敗）配列ごと別物になるので、その時に全部捨てる。ピンの位置が変わった時はそのピンだけ判定し直す。
+    // 判定そのもの（zoneAt・エリアの順番）は変えない＝結果は従来と同じ。
+    const pinZoneCache = new Map();
+    let pinZoneCacheSrc = null;
     function pinZone(p) {
-      return (typeof p.lat === "number" && typeof p.lng === "number") ? zoneAt(p.lat, p.lng) : null;
+      if (!(typeof p.lat === "number" && typeof p.lng === "number")) return null;
+      if (pinZoneCacheSrc !== excludeZones) { pinZoneCache.clear(); pinZoneCacheSrc = excludeZones; }
+      const e = pinZoneCache.get(p.id);
+      if (e && e.lat === p.lat && e.lng === p.lng) return e.z;
+      const z = zoneAt(p.lat, p.lng);
+      pinZoneCache.set(p.id, { lat: p.lat, lng: p.lng, z });
+      return z;
     }
     // 斜線（右上がり45°）を多角形の内側だけに引く。戻り値は線分 [[{lat,lng},{lat,lng}], ...]。
     //   経度に cos(緯度) を掛けて平面（m）に直してから計算する（そのままだと角度と間隔が歪む）。
@@ -4278,10 +4296,33 @@
     // 理由：居住中／重複／位置不正／その他。だれが・いつも残す。印は管理者だけが付け外しできる（firestore.rules で本人は変えられない）。
     const REWARD_REASONS = ["居住中", "重複", "位置不正", "その他"];
     const DUP_RADIUS_M = 10;   // この距離以内に別のピンがあれば「重複の可能性」を出す（印を付けるかは人が決める）
+    // 近くのピンを探すための格子（マス → allPins の添字の並び）。allPins が入れ替わった時（受信のたび）だけ作り直す。
+    // 以前は一覧のカード1枚ごとに全ピンと距離を測っていた（京都 100枚×3.1万件で約2.5秒）。
+    // マスの大きさは 10m より十分大きい（緯度0.0002°≈22m・経度0.0003°≈27m@北緯35°）ので、
+    // 10m 以内のピンは必ず隣り合う 3×3 マスに入る。判定の式・並び（allPins の順）は従来と同じ。
+    const DUP_CELL_LAT = 0.0002, DUP_CELL_LNG = 0.0003;
+    let dupGrid = null, dupGridSrc = null;
+    function dupCellKey(lat, lng) { return Math.floor(lat / DUP_CELL_LAT) + "," + Math.floor(lng / DUP_CELL_LNG); }
     function nearbyPins(p) {
       if (p.lat == null || p.lng == null) return [];
+      if (dupGridSrc !== allPins) {
+        dupGrid = new Map(); dupGridSrc = allPins;
+        allPins.forEach((q, i) => {
+          if (q.lat == null || q.lng == null) return;
+          const k = dupCellKey(q.lat, q.lng);
+          const cell = dupGrid.get(k);
+          if (cell) cell.push(i); else dupGrid.set(k, [i]);
+        });
+      }
       const cos = Math.cos(p.lat * Math.PI / 180);
-      return allPins.filter(q => q.id !== p.id && q.lat != null && q.lng != null
+      const r = Math.floor(p.lat / DUP_CELL_LAT), c = Math.floor(p.lng / DUP_CELL_LNG);
+      const idx = [];
+      for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) {
+        const cell = dupGrid.get((r + i) + "," + (c + j));
+        if (cell) idx.push(...cell);
+      }
+      idx.sort((a, b) => a - b);   // allPins の順（作成日時の新しい順）に戻す＝表示する先頭2件が従来と同じになる
+      return idx.map(i => allPins[i]).filter(q => q.id !== p.id
         && Math.hypot((q.lat - p.lat) * 110540, (q.lng - p.lng) * 111320 * cos) <= DUP_RADIUS_M);
     }
     function rewardRowHTML(p) {
