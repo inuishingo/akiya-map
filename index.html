@@ -693,6 +693,11 @@
       if (st.session.phase === "break") return ["break_end"];
       return ["in"];
     }
+    // 範囲外の画面の距離。1,000m 以上は km（小数1桁）、未満は m。例：107794 → 107.8km／999.6 → 1.0km
+    function punchDistText(m) {
+      const r = Math.round(m);
+      return r >= 1000 ? (r / 1000).toFixed(1) + "km" : r + "m";
+    }
     // その勤務日の最初の出勤の doc ID。理由なしの出勤はこの ID でしか作れない（rules）。
     //   打刻は追加のみ＝この ID は1日1回しか使えないので、2回目以降の出勤は別 ID＋理由必須になる。
     function punchFirstInId(uid, workDate) { return "in_" + uid + "_" + workDate; }
@@ -886,7 +891,7 @@
 
     // 理由が必須の打刻の確認（範囲外・位置なし・打刻場所が読めない・同じ勤務日の再出勤）。
     //   理由を書いて打刻するなら理由の文字列、やめるなら null。理由なしでは打刻させない（rules も同じ）。
-    function askPunchReason(title, detail, note, placeholder = "理由（必須）例：建物の中で位置がずれた") {
+    function askPunchReason(title, detail, note, placeholder = "理由（必須）例：打刻忘れ") {
       return new Promise(resolve => {
         const m = document.getElementById("punchAreaModal");
         const ta = document.getElementById("punchAreaReason");
@@ -958,7 +963,7 @@
               inArea = dist <= (Number(site.radiusM) || 100);
               if (!inArea) {
                 ask = ["打刻可能範囲外です",
-                       `事務所から約${Math.round(dist)}m 離れています。`,
+                       `事務所から約${punchDistText(dist)} 離れています。`,
                        "位置がずれている・事務所以外で打刻が必要などの場合は、理由を書いて打刻してください。範囲外の印が付き、管理者が確認します。"];
               }
             }
@@ -4164,7 +4169,7 @@
     <div class="punch-modal-title" id="punchAreaTitle">打刻可能範囲外です</div>
     <div class="punch-modal-text" id="punchAreaDist"></div>
     <div class="punch-modal-text" id="punchAreaNote"></div>
-    <textarea id="punchAreaReason" maxlength="500" placeholder="理由（必須）例：建物の中で位置がずれた"></textarea>
+    <textarea id="punchAreaReason" maxlength="500" placeholder="理由（必須）例：打刻忘れ"></textarea>
     <div class="punch-modal-actions">
       <button id="punchAreaCancel" class="punch-modal-cancel">やめる</button>
       <button id="punchAreaOk" class="punch-modal-ok" disabled>理由を書いて打刻する</button>
