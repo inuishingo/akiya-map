@@ -192,6 +192,19 @@ DM送付済みリスト（2025/1/23〜2026/11/19・91便。冊子時代の79便�
 - 「存在＝現周回で調査済み」。周回リセット(C-2)ではマスを**削除**する（薄く残さない・surveyRoundは持たせない）。
 - 塗り色は担当者色（`staffColor(surveyedBy)` = `displayNames[email].order` → STAFF_PALETTE）。ピンのラベル色とは別系統。
 
+## タイムカード（T-1・2026-12 追加／2027-01-01 から本番運用）
+
+アルバイト調査員の打刻。**HM Cloud の給与計算がサーバー権限で直接読む**ので、コレクション名・項目を変えるときは先に HM Cloud 側へ知らせる。仕様書の正本は claude.ai の Doc「空家MAP タイムカード機能 仕様検討」。
+- 打刻区分 `displayNames/{email}.punchType`：`office`（事務所打刻・範囲判定あり）／`direct`（直行・場所を記録するだけ）／`none`・未設定（打刻なし＝画面もピン登録も従来どおり）。変えられるのは自店の管理者だけ（rules）
+- `time_punches`：`email`(小文字)・`uid`・`branch`・`workDate`(JST・出勤の日を休憩/戻り/退勤が引き継ぐ)・`type`(in/break_start/break_end/out)・`at`(serverTimestamp)・`clientAt`・`offline`・`geo`({lat,lng,accuracyM}|null)・`inArea`(true/false/null)・`mode`・`source`(app/admin)・`reason`。source:admin は `by`・`createdAt` も持つ
+- `time_punch_fixes`：`email`・`branch`・`workDate`・`action`(void/add/noBreak)・`target`・`type`・`at`・`reason`(必須)・`by`・`createdAt`。本人は自分の打刻の void を at から60秒以内だけ作れる
+- **両方とも update/delete は管理者も含めて不可**（労働時間の記録）。直しは fix を足す
+- `punch_sites/{branch}`：`{lat, lng, radiusM}`。office の人だけ距離で判定。範囲外は理由つきで `inArea:false` として記録する（止めない）
+- `offline:true` の打刻は `at` がサーバー到着時刻なので、時刻は `clientAt` を使う（index.html の表示もそうしている）
+- 給与・休憩控除・残業の計算はここに置かない（HM Cloud の仕事）。時給・給与額などお金の情報はコードにもデータにも入れない（public）
+- 日またぎ：出勤した翌日の 5:00（JST）までは同じ勤務。同じ勤務日の再出勤はできない
+- 検証：`node scripts/verify-t1-punch.mjs`（純ロジック＋ルール。エミュレータ起動中）。index.html は `?emu=1` でエミュレータ確認（docs/local-dev.md 3-1）
+
 ## 【C-3 保留・申し送り】survey_grids への areaCode 付与
 
 C-2（エリア別の周回リセット）にはグリッドの市区町村判定が要る。当初 ZENRIN reverse（ピンと同一経路）で

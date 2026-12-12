@@ -56,10 +56,16 @@ service cloud.firestore {
     }
 
     // メール→表示名の対応。手動でdoc追加運用（doc ID=メール, field name）。
-    // 読み取りのみ許可。クライアントからの改変は不可。
+    // クライアントからの改変は、管理者による punchType（打刻区分）の切り替えだけ（T-1）。
+    //   自店のアカウントだけ。店は doc の branch → 無ければ doc ID（メール）で判定（userBranch と同じ考え方）。
+    //   name・branch・order などそれ以外の項目は、今までどおりクライアントからは変えられない。
     match /displayNames/{email} {
       allow read: if isSignedIn();
-      allow write: if false;
+      allow update: if isAdmin()
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['punchType'])
+                    && request.resource.data.punchType in ['office', 'direct', 'none']
+                    && zoneBranchOk(dnBranch(email, resource.data));
+      allow create, delete: if false;
     }
 
     // 調査周回マスタ（survey_rounds）。doc ID=`${branch}__${areaCode}`（areaCode=JIS5桁市区町村コード。例 "名古屋__23208"＝津島市）。
@@ -190,6 +196,151 @@ service cloud.firestore {
                     && request.resource.data.createdBy == resource.data.createdBy
                     && request.resource.data.createdAt == resource.data.createdAt;
       allow delete: if isAdmin() && zoneBranchOk(resource.data.branch);
+    }
+    // ───────────────────────────────────────────────────────────────
+
+    // ───────────────────────────────────────────────────────────────
+    // タイムカード（T-1）。HM Cloud の給与計算がサーバー権限で読む（ここのルールは通らない）。
+    //   打刻は労働時間の記録なので、足すだけ。直す・消すは管理者も含めて誰もできない。
+    //   修正は time_punch_fixes に void（無効化）/ add（追加）/ noBreak（休憩取れず）を足して表す。
+    //   名前と項目を変えるときは、先に HM Cloud 側に知らせること。
+    function dnBranch(id, d) {
+      let b = d.get('branch', '');
+      return (b is string && b.trim() != '') ? b.trim() : (id.lower().matches('.*kyoto.*') ? '京都' : '名古屋');
+    }
+    function punchTypeOk(t) {
+      return t in ['in', 'break_start', 'break_end', 'out'];
+    }
+    function ymdOk(s) {
+      return s is string && s.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$');
+    }
+    function geoOk(g) {
+      return g == null
+        || (g is map && g.keys().hasOnly(['lat', 'lng', 'accuracyM']) && g.keys().hasAll(['lat', 'lng', 'accuracyM'])
+            && g.lat is number && g.lng is number && (g.accuracyM == null || g.accuracyM is number));
+    }
+    // 本人がアプリで押した打刻。at はサーバー時刻だけ（端末時計の値は通らない）。
+    //   offline:true は電波が戻ってから送った打刻（押した時刻は clientAt）。
+    //   範囲外（inArea:false）は理由が必須。直行（direct）は範囲を判定しないので inArea は null。
+    function selfPunchOk(d) {
+      return d.keys().hasOnly(['email', 'uid', 'branch', 'workDate', 'type', 'at', 'clientAt', 'offline',
+                               'geo', 'inArea', 'mode', 'source', 'reason'])
+        && d.keys().hasAll(['email', 'uid', 'branch', 'workDate', 'type', 'at', 'clientAt', 'offline',
+                            'geo', 'inArea', 'mode', 'source', 'reason'])
+        && d.source == 'app'
+        && d.uid == request.auth.uid
+        && d.email == emailLc()
+        && d.at == request.time
+        && d.clientAt is timestamp
+        && d.offline is bool
+        && punchTypeOk(d.type)
+        && ymdOk(d.workDate)
+        && d.mode in ['office', 'direct']
+        && geoOk(d.geo)
+        && (d.inArea == null || d.inArea is bool)
+        && (d.mode != 'direct' || d.inArea == null)
+        && d.reason is string && d.reason.size() <= 500
+        && (d.inArea != false || d.reason.trim().size() > 0)
+        && d.branch == userBranch();
+    }
+    // 管理者が管理画面で足した打刻（打刻が無い日・障害の日）。理由・足した人・足した時刻が必須。
+    function adminPunchOk(d) {
+      return isAdmin()
+        && d.keys().hasOnly(['email', 'uid', 'branch', 'workDate', 'type', 'at', 'clientAt', 'offline',
+                             'geo', 'inArea', 'mode', 'source', 'reason', 'by', 'createdAt'])
+        && d.keys().hasAll(['email', 'uid', 'branch', 'workDate', 'type', 'at', 'clientAt', 'offline',
+                            'geo', 'inArea', 'mode', 'source', 'reason', 'by', 'createdAt'])
+        && d.source == 'admin'
+        && d.by == emailLc()
+        && d.createdAt == request.time
+        && d.email is string && d.email.size() > 0 && d.email == d.email.lower()
+        && d.uid is string
+        && d.at is timestamp
+        && (d.clientAt == null || d.clientAt is timestamp)
+        && d.offline == false
+        && punchTypeOk(d.type)
+        && ymdOk(d.workDate)
+        && d.mode in ['office', 'direct']
+        && geoOk(d.geo)
+        && (d.inArea == null || d.inArea is bool)
+        && d.reason is string && d.reason.trim().size() > 0 && d.reason.size() <= 500
+        && zoneBranchOk(d.branch);
+    }
+    // 読める人：本人（email が自分）／自店の管理者。
+    //   resource == null（まだ無い doc の get）は読ませる。電波が戻った時の再送で
+    //   「この打刻はもう届いているか」を確かめるのに使う。中身が無いので漏れるものは無い。
+    function punchReadOk() {
+      return resource == null
+        || resource.data.email == emailLc()
+        || (isAdmin() && zoneBranchOk(resource.data.branch));
+    }
+    match /time_punches/{punchId} {
+      allow read: if isSignedIn() && punchReadOk();
+      allow create: if isSignedIn()
+                    && (selfPunchOk(request.resource.data) || adminPunchOk(request.resource.data));
+      allow update, delete: if false;
+    }
+
+    // 本人の「取り消し」：自分がアプリで押した打刻の void を、その打刻の at から60秒以内だけ作れる。
+    //   勤務日・店は対象の打刻と同じ値でなければ通らない。
+    function selfVoidCheck(d, p) {
+      return p.uid == request.auth.uid
+        && p.source == 'app'
+        && d.workDate == p.workDate
+        && d.branch == p.branch
+        && request.time < p.at + duration.value(60, 's');
+    }
+    function selfVoidOk(d) {
+      return d.keys().hasOnly(['email', 'branch', 'workDate', 'action', 'target', 'type', 'at', 'reason', 'by', 'createdAt'])
+        && d.keys().hasAll(['email', 'branch', 'workDate', 'action', 'target', 'type', 'at', 'reason', 'by', 'createdAt'])
+        && d.action == 'void'
+        && d.email == emailLc()
+        && d.by == emailLc()
+        && d.createdAt == request.time
+        && d.type == null && d.at == null
+        && d.reason is string && d.reason.trim().size() > 0 && d.reason.size() <= 500
+        && d.target is string && d.target.size() > 0
+        && exists(/databases/$(database)/documents/time_punches/$(d.target))
+        && selfVoidCheck(d, get(/databases/$(database)/documents/time_punches/$(d.target)).data);
+    }
+    // 管理者の修正（自店のみ・理由必須）。
+    //   void ＝ target の打刻を無効にする（type・at は null）
+    //   add  ＝ type・at の打刻を足す（target は null）
+    //   noBreak ＝ その日は休憩が取れなかった印（target・type・at は null）
+    function adminFixOk(d) {
+      return isAdmin()
+        && d.keys().hasOnly(['email', 'branch', 'workDate', 'action', 'target', 'type', 'at', 'reason', 'by', 'createdAt'])
+        && d.keys().hasAll(['email', 'branch', 'workDate', 'action', 'target', 'type', 'at', 'reason', 'by', 'createdAt'])
+        && d.action in ['void', 'add', 'noBreak']
+        && d.by == emailLc()
+        && d.createdAt == request.time
+        && d.email is string && d.email.size() > 0 && d.email == d.email.lower()
+        && ymdOk(d.workDate)
+        && d.reason is string && d.reason.trim().size() > 0 && d.reason.size() <= 500
+        && (d.action != 'void' || (d.target is string && d.target.size() > 0 && d.type == null && d.at == null))
+        && (d.action != 'add' || (d.target == null && punchTypeOk(d.type) && d.at is timestamp))
+        && (d.action != 'noBreak' || (d.target == null && d.type == null && d.at == null))
+        && zoneBranchOk(d.branch);
+    }
+    match /time_punch_fixes/{fixId} {
+      allow read: if isSignedIn() && punchReadOk();
+      allow create: if isSignedIn()
+                    && (selfVoidOk(request.resource.data) || adminFixOk(request.resource.data));
+      allow update, delete: if false;
+    }
+
+    // 打刻してよい場所（店ごと）。doc ID = branch（"名古屋" / "京都"）。{lat, lng, radiusM}。
+    //   事務所打刻（office）の人だけ、ここからの距離で範囲内かを判定する。
+    //   読むのはログインしている全員（現場アプリが判定に使う）。書けるのは自店の管理者だけ。
+    match /punch_sites/{branch} {
+      allow read: if isSignedIn();
+      allow create, update: if isAdmin() && zoneBranchOk(branch)
+                    && request.resource.data.keys().hasOnly(['lat', 'lng', 'radiusM', 'updatedBy', 'updatedAt'])
+                    && request.resource.data.keys().hasAll(['lat', 'lng', 'radiusM'])
+                    && request.resource.data.lat is number && request.resource.data.lng is number
+                    && request.resource.data.radiusM is number
+                    && request.resource.data.radiusM >= 10 && request.resource.data.radiusM <= 1000;
+      allow delete: if false;
     }
     // ───────────────────────────────────────────────────────────────
   }

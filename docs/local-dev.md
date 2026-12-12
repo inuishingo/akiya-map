@@ -7,8 +7,10 @@
 これまでは「乾がデプロイ → Claude Code が動作確認 → 直す → また乾がデプロイ」の往復が必要だった。
 エミュレータを使うと、本番に一切触れずに同じ検証が回せる。
 
-> **`index.html`（現場アプリ）は対象外。** こちらは localhost で開いても**本番の Firestore に繋がる**。
-> エミュレータ分岐を入れたのは `admin.html` だけ。現場アプリを触るときは本番データだと思って扱うこと。
+> **`index.html`（現場アプリ）も 2026-12（タイムカード T-1）から `?emu=1` でエミュレータに向けられる。**
+> 条件は admin.html と同じ（localhost かつ `?emu=1`）。向くのは **Firestore だけ**（Auth・zenrin・youto は本番）。
+> `?emu=1` を付けずに開くと**本番の Firestore に繋がる**。打刻（`time_punches`）は本番に入ると消せないので、
+> 打刻まわりの確認は必ずエミュレータで行う（→ 3-1）。
 
 ---
 
@@ -155,6 +157,19 @@ node scripts/verify-emu-guard.mjs admin.html
 
 `displayNames` が空でも動く（自店は「名古屋」にフォールバックする）。
 京都アカウントの挙動を見たいときは `displayNames/{メール}` に `branch` を入れる。
+
+### 3-1. タイムカード（T-1）を index.html で確かめるとき
+
+http://localhost:8000/index.html?emu=1 で開く。Emulator UI（http://127.0.0.1:4000/firestore）で次の2つを入れておく
+（エミュレータを再起動すると消える）。
+
+| コレクション / doc ID | フィールド |
+|---|---|
+| `displayNames` / ログインするメール（大文字小文字もそのまま） | `name`（文字）・`branch` = `名古屋`・`punchType` = `office` か `direct` |
+| `punch_sites` / `名古屋` | `lat` = 35.126869・`lng` = 136.929306・`radiusM` = 100（数値） |
+
+`punchType` が無い・`none` の人には打刻バーが出ない（今までどおり）。
+ルールの権限は `node scripts/verify-t1-punch.mjs`（エミュレータ起動中）で通しで確かめられる。
 
 ---
 
@@ -353,7 +368,7 @@ firebase deploy --only functions:areaPolygon
 
 ## 8. やらないこと
 
-- `index.html` にエミュレータ分岐を足さない（現場アプリは常に本番）
+- `index.html` のエミュレータ分岐は Firestore だけにとどめる（Auth・地図は本番のまま。条件は admin.html と同じ）
 - 切り替え条件に hostname 以外を足さない（URLパラメータ・localStorage 等）
 - 鍵・トークンをリポジトリ内のファイルに書かない
 - `firebase deploy`（引数なし）と `--only functions`（名指しなし）を打たない

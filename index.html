@@ -17,7 +17,7 @@
     import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
     import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged }
       from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
-    import { getFirestore, collection, addDoc, query, where, getDocs, getDoc, onSnapshot, updateDoc, deleteDoc, doc, setDoc, deleteField, serverTimestamp, runTransaction }
+    import { getFirestore, connectFirestoreEmulator, collection, addDoc, query, where, getDocs, getDoc, getDocFromServer, onSnapshot, updateDoc, deleteDoc, doc, setDoc, deleteField, serverTimestamp, runTransaction, Timestamp }
       from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
 
     const firebaseConfig = {
@@ -32,6 +32,32 @@
     const app = initializeApp(firebaseConfig);
     const auth = getAuth(app);
     const db = getFirestore(app);
+
+    // ═══════════════════════════════════════════════════════════════
+    // ローカル開発：Firestore エミュレータ接続（admin.html と同じ条件・2026-12 T-1 で追加）
+    //   localhost「かつ」?emu=1 のときだけ。本番URL（GitHub Pages）では構造的に発火しない。
+    //   打刻（time_punches）は本番に入ると消せないため、開発中の確認はエミュレータで行う。
+    //   エミュレータに向くのは Firestore だけ。Auth・zenrin・youto は本番のまま（実アカウントでログイン）。
+    //   エミュレータは空なので displayNames/{メール}（punchType・branch）と punch_sites を入れておくこと（docs/local-dev.md）。
+    // ═══════════════════════════════════════════════════════════════
+    const IS_LOCALHOST = location.hostname === "localhost" || location.hostname === "127.0.0.1";
+    const IS_EMULATOR = IS_LOCALHOST && new URLSearchParams(location.search).get("emu") === "1";
+    const EMU_FIRESTORE_PORT = 8080;   // firebase.json の emulators.firestore.port と一致させること
+    if (IS_EMULATOR) {
+      connectFirestoreEmulator(db, location.hostname, EMU_FIRESTORE_PORT);
+      console.warn(`[emulator] Firestore -> ${location.hostname}:${EMU_FIRESTORE_PORT}（本番DBには書き込みません）`);
+      const showEmuBanner = () => {
+        if (document.getElementById("emuBanner")) return;
+        document.documentElement.classList.add("emu-on");
+        const bar = document.createElement("div");
+        bar.id = "emuBanner";
+        bar.textContent = `🧪 エミュレータ接続中（Firestore :${EMU_FIRESTORE_PORT} / Auth・地図は本番）— 本番データではありません`;
+        document.body.appendChild(bar);
+        document.title = "🧪[EMU] " + document.title;
+      };
+      if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", showEmuBanner);
+      else showEmuBanner();
+    }
 
     // ===== STATE =====
     let map = null;
@@ -422,13 +448,18 @@
     // メール→表示名マップ。displayNames コレクション（doc ID=メール, field name）を全件読む。
     // 未登録メールはメールのままフォールバック（落とさない）。手動でdoc追加すれば即反映。
     let staffNameMap = {};
+    let myDisplayDoc = null;   // 自分の displayNames doc（打刻区分 punchType・店 branch を読む。T-1）
     async function buildStaffNames() {
       staffNameMap = {};
+      myDisplayDoc = null;
+      const me = currentUser ? currentUser.email : "";
       try {
         const snap = await getDocs(collection(db, "displayNames"));
         snap.forEach(d => {
           const n = d.data().name;
           if (n) staffNameMap[d.id] = n;   // d.id = メールアドレス
+          // rules の userBranch() は doc ID＝トークンのメールそのままで引く。同じ doc を自分の分とする。
+          if (d.id === me) myDisplayDoc = d.data();
         });
       } catch(e) {}
     }
@@ -561,6 +592,512 @@
     }
     window.addEventListener("online", syncOfflineQueue);
 
+    // ═══════════════════════════════════════════════════════════════
+    // タイムカード（T-1）
+    //   打刻区分 displayNames[自分].punchType：'office'＝事務所打刻／'direct'＝直行打刻／'none'・未設定＝打刻なし。
+    //   'none' の人には何も出さず、ピン登録も止めない（業務委託・営業・事務は今までどおり）。
+    //   打刻は time_punches に足すだけ。取り消しは time_punch_fixes に void を足す（60秒以内・本人）。
+    //   給与・休憩控除の計算はしない（HM Cloud の仕事）。画面に出すのは打刻の差だけ。
+    // ═══════════════════════════════════════════════════════════════
+
+    // ── ここから T-1 打刻 純ロジック（scripts/verify-t1-punch.mjs が抜き出して境界値を確かめる）──
+    const PUNCH_TYPES = ["in", "break_start", "break_end", "out"];
+    const PUNCH_LABEL = { in: "出勤", break_start: "休憩", break_end: "戻り", out: "退勤" };
+    const PUNCH_ROLLOVER_HOUR = 5;     // 出勤した翌日のこの時刻（JST）までは同じ勤務として扱う
+    const PUNCH_UNDO_MS = 60000;       // 本人が取り消せる時間（rules も60秒）
+    const PUNCH_DAY_MS = 86400000;
+    const PUNCH_JST_MS = 9 * 3600000;
+
+    function punchYmd(ms) { return new Date(ms + PUNCH_JST_MS).toISOString().slice(0, 10); }
+    function punchHM(ms) {
+      const d = new Date(ms + PUNCH_JST_MS);
+      return d.getUTCHours() + ":" + String(d.getUTCMinutes()).padStart(2, "0");
+    }
+    function punchAddDays(ymd, n) {
+      return new Date(Date.parse(ymd + "T00:00:00Z") + n * PUNCH_DAY_MS).toISOString().slice(0, 10);
+    }
+    function punchMD(ymd) { return Number(ymd.slice(5, 7)) + "/" + Number(ymd.slice(8, 10)); }
+    // 分単位の差。画面の「8:52〜16:01」と食い違わないよう、両端を分に切り捨ててから引く。
+    function punchMinutes(fromMs, toMs) {
+      return Math.floor(toMs / 60000) - Math.floor(fromMs / 60000);
+    }
+    function punchDur(min) {
+      return Math.floor(min / 60) + "時間" + String(min % 60).padStart(2, "0") + "分";
+    }
+
+    // 修正を重ねた「有効な打刻」の列（時刻順）。
+    //   punches: [{id, type, workDate, ms}] / fixes: [{id, action, target, type, workDate, ms}]
+    //   void の target に当たる打刻（または修正の add）を外し、add を打刻として足す。
+    function punchEffective(punches, fixes) {
+      const voided = new Set(fixes.filter(f => f.action === "void" && f.target).map(f => f.target));
+      const ev = [];
+      for (const p of punches) {
+        if (!voided.has(p.id) && PUNCH_TYPES.includes(p.type) && p.workDate && Number.isFinite(p.ms)) {
+          ev.push({ id: p.id, type: p.type, workDate: p.workDate, ms: p.ms });
+        }
+      }
+      for (const f of fixes) {
+        if (f.action === "add" && !voided.has(f.id) && PUNCH_TYPES.includes(f.type) && f.workDate && Number.isFinite(f.ms)) {
+          ev.push({ id: "fix:" + f.id, type: f.type, workDate: f.workDate, ms: f.ms });
+        }
+      }
+      ev.sort((a, b) => a.ms - b.ms);
+      return ev;
+    }
+    // その勤務日の状態。none＝出勤なし／working＝勤務中／break＝休憩中／done＝退勤済み
+    function punchPhaseOf(dayEvents) {
+      if (!dayEvents.some(e => e.type === "in")) return "none";
+      const last = dayEvents[dayEvents.length - 1].type;
+      if (last === "out") return "done";
+      if (last === "break_start") return "break";
+      return "working";
+    }
+    // 今の状態。
+    //   session    … 今の勤務（workDate と phase）。無ければ null（＝出勤前）
+    //   missingOut … 前の勤務日で退勤が無い日（今の勤務より前で、いちばん新しい日）。無ければ null
+    //   monthDays  … 今月（JST）の出勤日数（有効な「出勤」がある勤務日の数）
+    // 日をまたいだ勤務：前日に出勤して退勤していなければ、翌日 PUNCH_ROLLOVER_HOUR 時までは同じ勤務。
+    function punchState(events, nowMs) {
+      const today = punchYmd(nowMs);
+      const yesterday = punchAddDays(today, -1);
+      const jstHour = new Date(nowMs + PUNCH_JST_MS).getUTCHours();
+      const byDay = new Map();
+      for (const e of events) {
+        if (!byDay.has(e.workDate)) byDay.set(e.workDate, []);
+        byDay.get(e.workDate).push(e);
+      }
+      const phase = d => byDay.has(d) ? punchPhaseOf(byDay.get(d)) : "none";
+      let session = null;
+      if (phase(today) !== "none") {
+        session = { workDate: today, phase: phase(today) };
+      } else if (jstHour < PUNCH_ROLLOVER_HOUR && (phase(yesterday) === "working" || phase(yesterday) === "break")) {
+        session = { workDate: yesterday, phase: phase(yesterday) };
+      }
+      let missingOut = null;
+      const before = [...byDay.keys()].filter(d => d < (session ? session.workDate : today) && phase(d) !== "none").sort();
+      if (before.length) {
+        const last = before[before.length - 1];
+        if (phase(last) === "working" || phase(last) === "break") missingOut = last;
+      }
+      const month = today.slice(0, 7);
+      let monthDays = 0;
+      for (const [d, evs] of byDay) if (d.slice(0, 7) === month && evs.some(e => e.type === "in")) monthDays++;
+      return { today, session, missingOut, monthDays };
+    }
+    // 押せるボタン。出勤前・退勤済みの日は「出勤」だけ／勤務中は休憩・退勤／休憩中は戻りだけ。
+    //   同じ日の再出勤はしない（退勤済みの日は何も押せない）。
+    function punchAllowedTypes(st) {
+      if (!st.session) return ["in"];
+      if (st.session.phase === "working") return ["break_start", "out"];
+      if (st.session.phase === "break") return ["break_end"];
+      return [];
+    }
+    // 退勤時のまとめ（打刻の差をそのまま出すだけ。休憩の控除はしない）。
+    function punchSummary(dayEvents, pinCount) {
+      const ins = dayEvents.filter(e => e.type === "in");
+      const outs = dayEvents.filter(e => e.type === "out");
+      if (!ins.length || !outs.length) return null;
+      const inMs = ins[0].ms, outMs = outs[outs.length - 1].ms;
+      const breaks = [];
+      let open = null;
+      for (const e of dayEvents) {
+        if (e.type === "break_start") open = e.ms;
+        else if (e.type === "break_end" && open != null) { breaks.push([open, e.ms]); open = null; }
+      }
+      const breakMin = breaks.reduce((s, [a, b]) => s + punchMinutes(a, b), 0);
+      const work = `出勤 ${punchHM(inMs)}〜退勤 ${punchHM(outMs)}（${punchDur(punchMinutes(inMs, outMs))}）`;
+      const brk = breaks.length
+        ? `休憩 ${breakMin}分（${breaks.map(([a, b]) => punchHM(a) + "〜" + punchHM(b)).join("・")}）`
+        : "休憩の打刻なし";
+      return `${work}／${brk}／今日のピン ${pinCount}件`;
+    }
+    // ── ここまで T-1 打刻 純ロジック ──
+
+    let punchMode = "none";        // 'office' | 'direct' | 'none'
+    let punchBranch = "名古屋";     // rules の userBranch() と同じ判定（displayNames.branch → メール）
+    let punchEmail = "";           // 小文字のメール（time_punches.email）
+    let punchServer = [];          // サーバーから読んだ自分の打刻 [{id,type,workDate,ms,atMs}]
+    let punchFixes = [];           // サーバーから読んだ自分の修正 [{id,action,target,type,workDate,ms}]
+    let punchLocalVoids = [];      // この端末で取り消した打刻のID（読み直すまでの間の反映用）
+    let punchQueue = [];           // 未送信の打刻 [{id, clientAtMs, f:{...}}]（localStorage に控える）
+    let punchInflight = new Map(); // 送信中 id -> Promise
+    let punchLoaded = false;       // 一度でも状態を確定できたか（サーバー or 端末の控え）
+    let punchBusy = false;
+    let punchSyncing = false;
+    let punchTimer = null;
+    let punchSite = undefined;     // punch_sites/{branch}。undefined＝未取得／null＝未設定
+    let punchUndo = null;          // { id, label, until }
+    let punchUndoTimer = null;
+
+    const punchQueueKey = () => "punchQueue:" + punchEmail;
+    const punchCacheKey = () => "punchCache:" + punchEmail;
+    function savePunchQueue() { try { localStorage.setItem(punchQueueKey(), JSON.stringify(punchQueue)); } catch (e) {} }
+    function punchEnabled() { return punchMode === "office" || punchMode === "direct"; }
+
+    // 今の有効な打刻（サーバー分＋未送信分＋この端末の取り消し）
+    function punchEvents() {
+      const ids = new Set(punchServer.map(p => p.id));
+      const pend = punchQueue.filter(q => !ids.has(q.id))
+        .map(q => ({ id: q.id, type: q.f.type, workDate: q.f.workDate, ms: q.clientAtMs }));
+      const voids = punchLocalVoids.map(id => ({ id: "local:" + id, action: "void", target: id }));
+      return punchEffective(punchServer.concat(pend), punchFixes.concat(voids));
+    }
+    function punchNow() { return punchState(punchEvents(), Date.now()); }
+
+    // 打刻の時刻：電波が戻ってから送った打刻（offline:true）は押した時刻（clientAt）、それ以外はサーバー時刻（at）。
+    function punchDocToEvent(id, d) {
+      const at = d.at && typeof d.at.toMillis === "function" ? d.at.toMillis() : null;
+      const cl = d.clientAt && typeof d.clientAt.toMillis === "function" ? d.clientAt.toMillis() : null;
+      const ms = (d.offline && cl != null) ? cl : (at != null ? at : cl);
+      return { id, type: d.type, workDate: d.workDate, ms, atMs: at };
+    }
+    function fixDocToEvent(id, d) {
+      const ms = d.at && typeof d.at.toMillis === "function" ? d.at.toMillis() : null;
+      return { id, action: d.action, target: d.target || null, type: d.type || null, workDate: d.workDate, ms };
+    }
+
+    // ログイン時：打刻区分を決めて、今月（と前の週）の打刻・修正を読む。
+    async function initPunch(user) {
+      resetPunch();
+      const dn = myDisplayDoc || {};
+      punchMode = (dn.punchType === "office" || dn.punchType === "direct") ? dn.punchType : "none";
+      const b = (typeof dn.branch === "string") ? dn.branch.trim() : "";
+      punchBranch = b || (String(user.email || "").toLowerCase().includes("kyoto") ? "京都" : "名古屋");
+      punchEmail = String(user.email || "").toLowerCase();
+      if (!punchEnabled()) return;   // 打刻なしの人には何も出さない
+      try { punchQueue = JSON.parse(localStorage.getItem(punchQueueKey()) || "[]").filter(q => q && q.id && q.f); }
+      catch (e) { punchQueue = []; }
+      const bar = document.getElementById("punchBar");
+      bar.style.display = "";
+      // バーの高さを上端固定の帯へ渡す（折り返しで高さが変わっても追従する）
+      const setH = () => document.documentElement.style.setProperty("--punch-h", bar.offsetHeight + "px");
+      if (!window.__punchBarRO && typeof ResizeObserver === "function") {
+        window.__punchBarRO = new ResizeObserver(() => { if (bar.style.display !== "none") setH(); });
+        window.__punchBarRO.observe(bar);
+      }
+      setH();
+      renderPunch();
+      punchTimer = setInterval(renderPunch, 30000);   // 日付・5時の切り替わりを画面に反映する
+      await loadPunches();
+      syncPunchQueue();
+    }
+    function resetPunch() {
+      punchMode = "none"; punchServer = []; punchFixes = []; punchLocalVoids = []; punchQueue = [];
+      punchLoaded = false; punchSite = undefined; punchBusy = false;
+      if (punchTimer) { clearInterval(punchTimer); punchTimer = null; }
+      hidePunchUndo();
+      const bar = document.getElementById("punchBar");
+      if (bar) bar.style.display = "none";
+      document.documentElement.style.setProperty("--punch-h", "0px");
+      const sum = document.getElementById("punchSummaryModal");
+      if (sum) sum.style.display = "none";
+    }
+
+    async function loadPunches() {
+      if (!punchEnabled() || !punchEmail) return;
+      const today = punchYmd(Date.now());
+      const monthStart = today.slice(0, 8) + "01";
+      const weekAgo = punchAddDays(today, -7);
+      const from = monthStart < weekAgo ? monthStart : weekAgo;
+      try {
+        const [ps, fs] = await Promise.all([
+          getDocs(query(collection(db, "time_punches"), where("email", "==", punchEmail), where("workDate", ">=", from))),
+          getDocs(query(collection(db, "time_punch_fixes"), where("email", "==", punchEmail), where("workDate", ">=", from))),
+        ]);
+        punchServer = ps.docs.map(d => punchDocToEvent(d.id, d.data())).filter(e => Number.isFinite(e.ms));
+        punchFixes = fs.docs.map(d => fixDocToEvent(d.id, d.data()));
+        // サーバーに載った取り消しは、端末側の控えから外す
+        const voided = new Set(punchFixes.filter(f => f.action === "void").map(f => f.target));
+        punchLocalVoids = punchLocalVoids.filter(id => !voided.has(id));
+        punchLoaded = true;
+        try { localStorage.setItem(punchCacheKey(), JSON.stringify({ punchServer, punchFixes, savedAt: Date.now() })); } catch (e) {}
+      } catch (e) {
+        // 電波なし等：端末の控えで状態を出す（無ければ「確認できません」）
+        try {
+          const c = JSON.parse(localStorage.getItem(punchCacheKey()) || "null");
+          if (c && Array.isArray(c.punchServer)) {
+            punchServer = c.punchServer; punchFixes = c.punchFixes || []; punchLoaded = true;
+          }
+        } catch (e2) {}
+      }
+      renderPunch();
+    }
+
+    // 位置：60秒以内の測位があれば使い、無ければ1回だけ取る（最大約9秒）。取れなければ null（打刻は止めない）。
+    function punchGetGeo() {
+      return new Promise(resolve => {
+        const f = lastDeviceFix;
+        if (f && Date.now() - f.at < MY_LOCATION_STALE_MS) {
+          return resolve({ lat: f.lat, lng: f.lng, accuracyM: Number.isFinite(f.acc) ? Math.round(f.acc) : null });
+        }
+        if (!navigator.geolocation) return resolve(null);
+        let done = false;
+        const fin = v => { if (!done) { done = true; resolve(v); } };
+        setTimeout(() => fin(null), 9000);
+        try {
+          navigator.geolocation.getCurrentPosition(
+            pos => {
+              try { recordDeviceFix(pos); } catch (e) {}
+              const acc = pos.coords.accuracy;
+              fin({ lat: pos.coords.latitude, lng: pos.coords.longitude, accuracyM: Number.isFinite(acc) ? Math.round(acc) : null });
+            },
+            () => fin(null),
+            { enableHighAccuracy: true, timeout: 8000, maximumAge: 30000 }
+          );
+        } catch (e) { fin(null); }
+      });
+    }
+    async function loadPunchSite() {
+      if (punchSite !== undefined) return punchSite;
+      try {
+        const s = await getDoc(doc(db, "punch_sites", punchBranch));
+        const d = s.exists() ? s.data() : null;
+        punchSite = (d && Number.isFinite(d.lat) && Number.isFinite(d.lng)) ? d : null;
+      } catch (e) {
+        return null;   // 読めなかった時は今回だけ未設定扱い（次の打刻で読み直す）
+      }
+      return punchSite;
+    }
+
+    // 範囲外の確認。理由を書いて打刻するなら理由の文字列、やめるなら null。
+    function askOutOfAreaReason(distM) {
+      return new Promise(resolve => {
+        const m = document.getElementById("punchAreaModal");
+        const ta = document.getElementById("punchAreaReason");
+        const ok = document.getElementById("punchAreaOk");
+        const cancel = document.getElementById("punchAreaCancel");
+        document.getElementById("punchAreaDist").textContent = `事務所から約${Math.round(distM)}m 離れています。`;
+        ta.value = "";
+        ok.disabled = true;
+        m.style.display = "flex";
+        const close = v => {
+          m.style.display = "none";
+          ta.oninput = null; ok.onclick = null; cancel.onclick = null;
+          resolve(v);
+        };
+        ta.oninput = () => { ok.disabled = ta.value.trim().length === 0; };
+        ok.onclick = () => { const r = ta.value.trim(); if (r) close(r.slice(0, 500)); };
+        cancel.onclick = () => close(null);
+      });
+    }
+
+    // 打刻ボタン
+    window.punchPress = async (type) => {
+      if (punchBusy || !punchEnabled() || !currentUser) return;
+      const st = punchNow();
+      if (!punchAllowedTypes(st).includes(type)) return;
+      punchBusy = true;
+      renderPunch();
+      try {
+        const pressMs = Date.now();
+        // 勤務日：出勤は押した日（JST）。休憩・戻り・退勤は今の勤務の日を引き継ぐ。
+        const workDate = type === "in" ? punchYmd(pressMs) : st.session.workDate;
+        const geo = await punchGetGeo();
+        let inArea = null, reason = "";
+        if (punchMode === "office" && geo) {
+          const site = await loadPunchSite();
+          if (site) {
+            const dist = distanceM(site.lat, site.lng, geo.lat, geo.lng);
+            inArea = dist <= (Number(site.radiusM) || 100);
+            if (!inArea) {
+              const r = await askOutOfAreaReason(dist);
+              if (r == null) return;   // やめた（何も記録しない）
+              reason = r;
+            }
+          }
+        }
+        const id = doc(collection(db, "time_punches")).id;   // 端末で先に ID を決める（再送で二重にしない）
+        const item = {
+          id, clientAtMs: pressMs,
+          f: { email: punchEmail, uid: currentUser.uid, branch: punchBranch, workDate, type,
+               geo, inArea, mode: punchMode, source: "app", reason },
+        };
+        punchQueue.push(item);
+        savePunchQueue();
+        const label = PUNCH_LABEL[type];
+        const sent = navigator.onLine ? "" : "（電波が戻ったら送ります）";
+        showPunchUndo(id, `${label} ${punchHM(pressMs)} を記録しました${sent}`, pressMs + PUNCH_UNDO_MS);
+        renderPunch();
+        if (type === "out") showPunchSummary(workDate);
+        if (navigator.onLine) sendPunch(item, false);
+      } finally {
+        punchBusy = false;
+        renderPunch();
+      }
+    };
+
+    // 1件送る。成功したら未送信の控えから外す。権限で拒否されたら控えから外して知らせる。
+    function sendPunch(item, offline) {
+      if (punchInflight.has(item.id)) return punchInflight.get(item.id);
+      const p = (async () => {
+        try {
+          await setDoc(doc(db, "time_punches", item.id), {
+            ...item.f,
+            at: serverTimestamp(),
+            clientAt: Timestamp.fromMillis(item.clientAtMs),
+            offline,
+          });
+          punchServer.push({ id: item.id, type: item.f.type, workDate: item.f.workDate, ms: item.clientAtMs, atMs: null });
+          punchQueue = punchQueue.filter(q => q.id !== item.id);
+          savePunchQueue();
+          return true;
+        } catch (e) {
+          if (e && e.code === "permission-denied") {
+            punchQueue = punchQueue.filter(q => q.id !== item.id);
+            savePunchQueue();
+            showToast(`${PUNCH_LABEL[item.f.type]}を記録できませんでした。管理者に連絡してください`, "error");
+          }
+          return false;   // それ以外（電波）は控えに残す＝次の同期で送る
+        } finally {
+          punchInflight.delete(item.id);
+          renderPunch();
+        }
+      })();
+      punchInflight.set(item.id, p);
+      return p;
+    }
+
+    // 未送信の打刻を送る（ログイン時・電波が戻った時）。
+    //   既にサーバーに届いているもの（送信中に画面を閉じた等）は送らずに控えから外す。
+    async function syncPunchQueue() {
+      if (punchSyncing || !navigator.onLine || !currentUser || !punchQueue.length) return;
+      punchSyncing = true;
+      try {
+        for (const item of punchQueue.slice()) {
+          if (punchInflight.has(item.id)) continue;
+          let exists = false;
+          try {
+            exists = (await getDocFromServer(doc(db, "time_punches", item.id))).exists();
+          } catch (e) { break; }   // まだ電波が無い
+          if (exists) {
+            punchQueue = punchQueue.filter(q => q.id !== item.id);
+            savePunchQueue();
+            continue;
+          }
+          const ok = await sendPunch(item, true);
+          if (!ok && !navigator.onLine) break;
+        }
+      } finally {
+        punchSyncing = false;
+        await loadPunches();
+      }
+    }
+    window.addEventListener("online", () => { if (punchEnabled()) syncPunchQueue(); });
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && punchEnabled()) { loadPunches(); syncPunchQueue(); }
+    });
+
+    // 取り消し（押してから60秒以内）。未送信なら控えから消すだけ。送信済みなら本人の void を足す。
+    function showPunchUndo(id, text, until) {
+      hidePunchUndo();
+      punchUndo = { id, until };
+      const el = document.getElementById("punchUndoToast");
+      document.getElementById("punchUndoText").textContent = text;
+      el.style.display = "flex";
+      punchUndoTimer = setTimeout(hidePunchUndo, Math.max(0, until - Date.now()));
+    }
+    function hidePunchUndo() {
+      if (punchUndoTimer) { clearTimeout(punchUndoTimer); punchUndoTimer = null; }
+      punchUndo = null;
+      const el = document.getElementById("punchUndoToast");
+      if (el) el.style.display = "none";
+    }
+    window.punchUndoLast = async () => {
+      const u = punchUndo;
+      if (!u || Date.now() > u.until) { hidePunchUndo(); return; }
+      hidePunchUndo();
+      const item = punchQueue.find(q => q.id === u.id);
+      if (item && !punchInflight.has(u.id)) {
+        punchQueue = punchQueue.filter(q => q.id !== u.id);
+        savePunchQueue();
+        closePunchSummary();
+        showToast("取り消しました");
+        renderPunch();
+        return;
+      }
+      if (punchInflight.has(u.id)) await punchInflight.get(u.id);
+      const p = punchServer.find(x => x.id === u.id);
+      if (!p) { showToast("取り消せませんでした（記録が見つかりません）", "error"); return; }
+      try {
+        await addDoc(collection(db, "time_punch_fixes"), {
+          email: punchEmail, branch: punchBranch, workDate: p.workDate,
+          action: "void", target: u.id, type: null, at: null,
+          reason: "本人が取り消し（60秒以内）", by: punchEmail, createdAt: serverTimestamp(),
+        });
+        punchLocalVoids.push(u.id);
+        closePunchSummary();
+        showToast("取り消しました");
+      } catch (e) {
+        showToast("取り消せませんでした。管理者に修正を頼んでください", "error");
+      }
+      renderPunch();
+    };
+
+    // 今日その人が登録したピン件数（勤務日の JST 日付で数える。未送信のピンも足す）
+    function punchPinCount(workDate) {
+      const uid = currentUser ? currentUser.uid : "";
+      let n = 0;
+      for (const p of lastPinDocs) if (p.data.uid === uid && jstYmd(p.data.createdAt) === workDate) n++;
+      for (const q of offlineQueue) if (q && q.uid === uid && jstYmd(q.createdAt) === workDate) n++;
+      return n;
+    }
+    function showPunchSummary(workDate) {
+      const evs = punchEvents().filter(e => e.workDate === workDate);
+      const text = punchSummary(evs, punchPinCount(workDate));
+      if (!text) return;
+      document.getElementById("punchSummaryText").textContent = text;
+      document.getElementById("punchSummaryModal").style.display = "flex";
+    }
+    function closePunchSummary() { document.getElementById("punchSummaryModal").style.display = "none"; }
+    window.closePunchSummary = closePunchSummary;
+
+    // ピンを登録してよいか（打刻対象の人は勤務中だけ）。だめなら理由を出して false。
+    //   状態がまだ一度も確定していない時（初回起動が電波なし等）は止めない＝現場を止めない。
+    function punchAllowsPin() {
+      if (!punchEnabled() || !punchLoaded) return true;
+      const st = punchNow();
+      if (st.session && st.session.phase === "working") return true;
+      if (!st.session) showToast("先に出勤を押してください", "warn");
+      else if (st.session.phase === "break") showToast("休憩中です。戻りを押してから登録してください", "warn");
+      else showToast("退勤済みです（ピンは登録できません）", "warn");
+      return false;
+    }
+
+    function renderPunch() {
+      if (!punchEnabled()) return;
+      const st = punchNow();
+      const allowed = punchAllowedTypes(st);
+      const statusEl = document.getElementById("punchStatus");
+      let text;
+      if (!punchLoaded) text = "打刻の状態を確認中…";
+      else if (!st.session) text = "未出勤";
+      else {
+        const evs = punchEvents().filter(e => e.workDate === st.session.workDate);
+        const inEv = evs.find(e => e.type === "in");
+        const last = evs[evs.length - 1];
+        const prefix = st.session.workDate !== st.today ? `${punchMD(st.session.workDate)} ` : "";
+        if (st.session.phase === "working") text = `${prefix}出勤中 ${punchHM(inEv.ms)}〜`;
+        else if (st.session.phase === "break") text = `${prefix}休憩中 ${punchHM(last.ms)}〜`;
+        else text = `退勤済み ${punchHM(inEv.ms)}〜${punchHM(last.ms)}`;
+      }
+      statusEl.textContent = text;
+      const pending = punchQueue.length ? `・未送信${punchQueue.length}件` : "";
+      document.getElementById("punchMonth").textContent = `今月 ${st.monthDays}日${pending}`;
+      document.querySelectorAll("#punchBar .punch-btn").forEach(b => {
+        b.disabled = punchBusy || !punchLoaded || !allowed.includes(b.dataset.t);
+      });
+      const warn = document.getElementById("punchWarn");
+      if (punchLoaded && st.missingOut) {
+        const y = punchAddDays(st.today, -1);
+        warn.textContent = st.missingOut === y
+          ? "⚠ 昨日の退勤がありません（管理者に修正を頼んでください）"
+          : `⚠ ${punchMD(st.missingOut)} の退勤がありません（管理者に修正を頼んでください）`;
+        warn.style.display = "";
+      } else {
+        warn.style.display = "none";
+      }
+    }
+
     // ===== AUTH =====
     // 起動直後は #boot だけを出し、認証が確定してから振り分ける（ログイン画面のチラつき防止）。
     onAuthStateChanged(auth, async user => {
@@ -576,6 +1113,7 @@
         // 担当者カラー/表示名は displayNames の全件読み。ログイン時に1回だけ読む
         // （以前は pins の onSnapshot ごとに読んでおり、ピン1件の追加/編集でも毎回 getDocs が走っていた）。
         await Promise.all([buildStaffColors(), buildStaffNames()]);
+        initPunch(user);   // タイムカード（打刻区分が office/direct の人だけバーを出す。待たない）
         initMap();
         // 再ログイン時は initMap が早期returnするため、map既存ならここで購読を張り直す
         // （初回ログインは map 生成後の ready コールバック内で listenPins する）
@@ -588,6 +1126,7 @@
         setPinLoading(null);   // 読み込み中の表示を残さない
         if (roundsUnsub) { roundsUnsub(); roundsUnsub = null; }
         if (zonesUnsub) { zonesUnsub(); zonesUnsub = null; }
+        resetPunch();   // 前の人の打刻状態を残さない（未送信の控えは localStorage に人ごとに残る）
         excludeZones = [];
         renderZones();   // 前の人の拠点のエリアを残さない
         if (map) {
@@ -940,6 +1479,7 @@
               map.addEventListener("click", function(e) {
                 if (gridMode) { toggleGridCell(e.latlng.lat, e.latlng.lng); return; }
                 if (youtoOn) { if (e && e.latlng) queryYouto(e.latlng); return; } // 用途地域ON＝属性取得（ピン追加しない）
+                if (!punchAllowsPin()) return;   // 打刻対象の人は勤務中だけピンを登録できる（T-1）
                 // 除外エリア内は確認だけ出す（止めはしない。立てるかどうかは調査員が決める）
                 const zone = zoneAt(e.latlng.lat, e.latlng.lng);
                 if (zone && !confirm(`除外エリア内です（${zone.name || "名前なし"}）。立てますか？`)) return;
@@ -2109,6 +2649,8 @@
       if (!pendingLatLng && !editingPinId) return;
       const status = document.querySelector('input[name="status"]:checked')?.value;
       if (!status) { showToast("ステータスを選択してください", "warn"); return; }
+      // 新規だけ確認（モーダルを開いたまま休憩・退勤を押した場合の保険）。既存ピンの編集は止めない。
+      if (!editingPinId && !punchAllowsPin()) return;
       const memo   = document.getElementById("memo").value.trim();
       const otherCompanyEl = document.getElementById("otherCompanyCheck");
       const otherCompany = otherCompanyEl ? otherCompanyEl.checked : false;
@@ -3358,6 +3900,73 @@
     .toast.ok    { background: #065f46; color: #6ee7b7; }
     .toast.error { background: #7f1d1d; color: #fca5a5; }
     .toast.warn  { background: #78350f; color: #fcd34d; }
+
+    /* ===== タイムカード（T-1） ===== */
+    .punch-bar {
+      flex-shrink: 0; z-index: 9; background: #0f172a; border-bottom: 1px solid #1f2937;
+      padding: 6px 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px;
+    }
+    .punch-info { display: flex; flex-direction: column; min-width: 0; flex: 1 1 120px; }
+    .punch-status { font-size: 13px; font-weight: 700; color: #f9fafb; white-space: nowrap; }
+    .punch-month { font-size: 11px; color: #9ca3af; }
+    .punch-btns { display: flex; gap: 6px; }
+    .punch-btn {
+      padding: 8px 10px; min-width: 52px; border-radius: 8px; border: none;
+      font-size: 14px; font-weight: 700; font-family: inherit; cursor: pointer;
+      background: #2563eb; color: #fff;
+    }
+    .punch-btn[data-t="break_start"], .punch-btn[data-t="break_end"] { background: #0d9488; }
+    .punch-btn[data-t="out"] { background: #b45309; }
+    .punch-btn:disabled { background: #1f2937; color: #4b5563; cursor: default; }
+    .punch-warn { flex-basis: 100%; font-size: 12px; font-weight: 700; color: #fcd34d; }
+    .punch-undo {
+      position: fixed; bottom: 132px; left: 50%; transform: translateX(-50%); z-index: 1001;
+      display: flex; align-items: center; gap: 12px; max-width: 94%;
+      padding: 10px 12px 10px 16px; border-radius: 22px; background: #065f46; color: #ecfdf5;
+      font-size: 13px; font-weight: 600; box-shadow: 0 4px 12px rgba(0,0,0,0.4);
+    }
+    .punch-undo button {
+      padding: 6px 12px; border-radius: 14px; border: 1px solid #6ee7b7; background: transparent;
+      color: #6ee7b7; font-size: 13px; font-weight: 700; font-family: inherit; cursor: pointer; white-space: nowrap;
+    }
+    .punch-modal {
+      position: fixed; inset: 0; z-index: 1000; background: rgba(0,0,0,0.55);
+      display: flex; align-items: center; justify-content: center; padding: 16px;
+    }
+    .punch-modal-box {
+      width: 100%; max-width: 400px; background: #111827; border: 1px solid #374151;
+      border-radius: 14px; padding: 18px; color: #e5e7eb;
+    }
+    .punch-modal-title { font-size: 16px; font-weight: 700; margin-bottom: 8px; color: #f9fafb; }
+    .punch-modal-text { font-size: 13px; line-height: 1.6; margin-bottom: 8px; color: #d1d5db; }
+    .punch-summary { font-size: 15px; color: #f9fafb; white-space: pre-wrap; }
+    .punch-modal-box textarea {
+      width: 100%; box-sizing: border-box; min-height: 72px; padding: 10px; border-radius: 8px;
+      border: 1px solid #374151; background: #1f2937; color: #f9fafb; font-size: 16px; font-family: inherit;
+    }
+    .punch-modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+    .punch-modal-actions button {
+      padding: 10px 14px; border-radius: 8px; border: none; font-size: 14px; font-weight: 700;
+      font-family: inherit; cursor: pointer;
+    }
+    .punch-modal-cancel { background: #374151; color: #e5e7eb; }
+    .punch-modal-ok { background: #2563eb; color: #fff; }
+    .punch-modal-ok:disabled { background: #1f2937; color: #4b5563; cursor: default; }
+    /* 画面上端からの固定位置で出す帯・表示は、打刻バーの高さ（--punch-h。バーを出す人だけ入る）だけ下げる */
+    .offline-badge { top: calc(60px + var(--punch-h, 0px)); }
+    .grid-banner, .youto-banner { top: calc(96px + var(--punch-h, 0px)); }
+    .youto-info { top: calc(130px + var(--punch-h, 0px)); }
+    .pin-limit-notice, .pin-load-notice { top: calc(172px + var(--punch-h, 0px)); }
+
+    /* エミュレータ接続中（localhost かつ ?emu=1 のときだけ。付与は先頭の module） */
+    #emuBanner {
+      position: fixed; top: 0; left: 0; right: 0; height: 26px; z-index: 99999;
+      display: flex; align-items: center; justify-content: center;
+      font-size: 12px; font-weight: 700; color: #431407;
+      background: repeating-linear-gradient(45deg, #fdba74 0 12px, #fb923c 12px 24px);
+      border-bottom: 1px solid #c2410c; pointer-events: none;
+    }
+    .emu-on #loginScreen, .emu-on #mapScreen { height: calc(100dvh - 26px); margin-top: 26px; }
   </style>
 </head>
 <body>
@@ -3384,6 +3993,20 @@
       <option value="">📍 続きへ ▼</option>
     </select>
     <button class="logout-btn" onclick="doLogout()">ログアウト</button>
+  </div>
+  <!-- タイムカード（T-1）。打刻区分が office/direct の人だけ表示（initPunch が出す） -->
+  <div class="punch-bar" id="punchBar" style="display:none">
+    <div class="punch-info">
+      <span id="punchStatus" class="punch-status">打刻の状態を確認中…</span>
+      <span id="punchMonth" class="punch-month"></span>
+    </div>
+    <div class="punch-btns">
+      <button class="punch-btn" data-t="in" onclick="punchPress('in')" disabled>出勤</button>
+      <button class="punch-btn" data-t="break_start" onclick="punchPress('break_start')" disabled>休憩</button>
+      <button class="punch-btn" data-t="break_end" onclick="punchPress('break_end')" disabled>戻り</button>
+      <button class="punch-btn" data-t="out" onclick="punchPress('out')" disabled>退勤</button>
+    </div>
+    <div class="punch-warn" id="punchWarn" style="display:none"></div>
   </div>
   <div id="map"></div>
   <div class="offline-badge" id="offlineBadge">📡 オフライン</div>
@@ -3443,6 +4066,35 @@
 
 <button class="update-bar" id="updateBar" onclick="applyUpdate()">🔄 更新があります。タップで再読み込み</button>
 <div class="toast" id="toast"></div>
+
+<!-- タイムカード（T-1）：取り消し（押してから60秒） -->
+<div class="punch-undo" id="punchUndoToast" style="display:none">
+  <span id="punchUndoText"></span>
+  <button onclick="punchUndoLast()">取り消し</button>
+</div>
+<!-- タイムカード（T-1）：事務所打刻で範囲外のとき -->
+<div class="punch-modal" id="punchAreaModal" style="display:none">
+  <div class="punch-modal-box">
+    <div class="punch-modal-title">打刻可能範囲外です</div>
+    <div class="punch-modal-text" id="punchAreaDist"></div>
+    <div class="punch-modal-text">位置がずれている・事務所以外で打刻が必要などの場合は、理由を書いて打刻してください。範囲外の印が付き、管理者が確認します。</div>
+    <textarea id="punchAreaReason" maxlength="500" placeholder="理由（必須）例：建物の中で位置がずれた"></textarea>
+    <div class="punch-modal-actions">
+      <button id="punchAreaCancel" class="punch-modal-cancel">やめる</button>
+      <button id="punchAreaOk" class="punch-modal-ok" disabled>理由を書いて打刻する</button>
+    </div>
+  </div>
+</div>
+<!-- タイムカード（T-1）：退勤時のまとめ（打刻の差をそのまま出す。給与計算の時間とは別物） -->
+<div class="punch-modal" id="punchSummaryModal" style="display:none" onclick="if(event.target===this)closePunchSummary()">
+  <div class="punch-modal-box">
+    <div class="punch-modal-title">おつかれさまでした</div>
+    <div class="punch-modal-text punch-summary" id="punchSummaryText"></div>
+    <div class="punch-modal-actions">
+      <button class="punch-modal-ok" onclick="closePunchSummary()">閉じる</button>
+    </div>
+  </div>
+</div>
 
 <script>
   // 【重要】このブロックは type="module" にしないこと。
