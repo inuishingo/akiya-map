@@ -605,6 +605,7 @@
     const PUNCH_LABEL = { in: "出勤", break_start: "休憩", break_end: "戻り", out: "退勤" };
     const PUNCH_ROLLOVER_HOUR = 5;     // 出勤した翌日のこの時刻（JST）までは同じ勤務として扱う
     const PUNCH_UNDO_MS = 60000;       // 本人が取り消せる時間（rules も60秒）
+    const PUNCH_TOAST_MS = 10000;      // 「◯◯ 8:52 を記録しました［取り消し］」を出しておく時間。以降は打刻バーに小さく残す
     const PUNCH_DAY_MS = 86400000;
     const PUNCH_JST_MS = 9 * 3600000;
 
@@ -684,20 +685,32 @@
       for (const [d, evs] of byDay) if (d.slice(0, 7) === month && evs.some(e => e.type === "in")) monthDays++;
       return { today, session, missingOut, monthDays };
     }
-    // 押せるボタン。出勤前・退勤済みの日は「出勤」だけ／勤務中は休憩・退勤／休憩中は戻りだけ。
-    //   同じ日の再出勤はしない（退勤済みの日は何も押せない）。
+    // 押せるボタン。出勤前は「出勤」だけ／勤務中は休憩・退勤／休憩中は戻りだけ／
+    //   退勤済みの日は「出勤」（＝同じ勤務日の再出勤。理由必須）。
     function punchAllowedTypes(st) {
       if (!st.session) return ["in"];
       if (st.session.phase === "working") return ["break_start", "out"];
       if (st.session.phase === "break") return ["break_end"];
-      return [];
+      return ["in"];
+    }
+    // その勤務日の最初の出勤の doc ID。理由なしの出勤はこの ID でしか作れない（rules）。
+    //   打刻は追加のみ＝この ID は1日1回しか使えないので、2回目以降の出勤は別 ID＋理由必須になる。
+    function punchFirstInId(uid, workDate) { return "in_" + uid + "_" + workDate; }
+    // 出勤〜退勤の組（再出勤した日は複数）。退勤が無い最後の組は含めない。
+    function punchWorkPairs(dayEvents) {
+      const pairs = [];
+      let open = null;
+      for (const e of dayEvents) {
+        if (e.type === "in" && open == null) open = e.ms;
+        else if (e.type === "out" && open != null) { pairs.push([open, e.ms]); open = null; }
+      }
+      return pairs;
     }
     // 退勤時のまとめ（打刻の差をそのまま出すだけ。休憩の控除はしない）。
+    //   再出勤した日は、出勤〜退勤の組をすべて足した合計を出す。
     function punchSummary(dayEvents, pinCount) {
-      const ins = dayEvents.filter(e => e.type === "in");
-      const outs = dayEvents.filter(e => e.type === "out");
-      if (!ins.length || !outs.length) return null;
-      const inMs = ins[0].ms, outMs = outs[outs.length - 1].ms;
+      const pairs = punchWorkPairs(dayEvents);
+      if (!pairs.length) return null;
       const breaks = [];
       let open = null;
       for (const e of dayEvents) {
@@ -705,7 +718,9 @@
         else if (e.type === "break_end" && open != null) { breaks.push([open, e.ms]); open = null; }
       }
       const breakMin = breaks.reduce((s, [a, b]) => s + punchMinutes(a, b), 0);
-      const work = `出勤 ${punchHM(inMs)}〜退勤 ${punchHM(outMs)}（${punchDur(punchMinutes(inMs, outMs))}）`;
+      const total = pairs.reduce((s, [a, b]) => s + punchMinutes(a, b), 0);
+      const spans = pairs.map(([a, b]) => `出勤 ${punchHM(a)}〜退勤 ${punchHM(b)}`).join("・");
+      const work = pairs.length === 1 ? `${spans}（${punchDur(total)}）` : `${spans}（合計 ${punchDur(total)}）`;
       const brk = breaks.length
         ? `休憩 ${breakMin}分（${breaks.map(([a, b]) => punchHM(a) + "〜" + punchHM(b)).join("・")}）`
         : "休憩の打刻なし";
@@ -869,9 +884,9 @@
       return punchSite;
     }
 
-    // 事務所打刻で「範囲内」と言えないとき（範囲外・位置なし・打刻場所が読めない）の確認。
+    // 理由が必須の打刻の確認（範囲外・位置なし・打刻場所が読めない・同じ勤務日の再出勤）。
     //   理由を書いて打刻するなら理由の文字列、やめるなら null。理由なしでは打刻させない（rules も同じ）。
-    function askPunchReason(title, detail, note) {
+    function askPunchReason(title, detail, note, placeholder = "理由（必須）例：建物の中で位置がずれた") {
       return new Promise(resolve => {
         const m = document.getElementById("punchAreaModal");
         const ta = document.getElementById("punchAreaReason");
@@ -880,6 +895,7 @@
         document.getElementById("punchAreaTitle").textContent = title;
         document.getElementById("punchAreaDist").textContent = detail;
         document.getElementById("punchAreaNote").textContent = note;
+        ta.placeholder = placeholder;
         ta.value = "";
         ok.disabled = true;
         m.style.display = "flex";
@@ -905,8 +921,23 @@
         const pressMs = Date.now();
         // 勤務日：出勤は押した日（JST）。休憩・戻り・退勤は今の勤務の日を引き継ぐ。
         const workDate = type === "in" ? punchYmd(pressMs) : st.session.workDate;
+        // 出勤の doc ID：その日の最初の出勤は決まった ID（理由なしで通る唯一の ID）。
+        //   既に使っていれば（退勤後の再出勤・出勤を取り消したあとの出勤）別 ID にして理由を必須にする。
+        const firstInId = punchFirstInId(currentUser.uid, workDate);
+        const firstInUsed = punchServer.some(p => p.id === firstInId) || punchQueue.some(q => q.id === firstInId);
+        const reasons = [];
+        if (type === "in" && firstInUsed) {
+          const again = st.session && st.session.phase === "done";
+          const r = await askPunchReason(
+            again ? "本日2回目の出勤です" : "本日の出勤を取り消したあとの出勤です",
+            again ? "今日は一度退勤しています。" : "今日の出勤は一度記録して取り消しています。",
+            "もう一度出勤する理由を書いてください。前の記録は消えずに残り、管理者が確認します。",
+            "理由（必須）例：間違えて退勤を押した");
+          if (r == null) return;   // やめた（何も記録しない）
+          reasons.push(r);
+        }
         const geo = await punchGetGeo();
-        let inArea = null, reason = "";
+        let inArea = null;
         // 事務所打刻：範囲内（inArea:true）と確かめられたときだけ確認なしで記録する。
         //   範囲外は inArea:false、位置なし・打刻場所が読めないときは inArea:null で、どれも理由が必須
         //   （位置情報の許可を切って範囲チェックを素通りさせないため）。直行打刻は判定しない（inArea:null・確認なし）。
@@ -935,10 +966,12 @@
           if (ask) {
             const r = await askPunchReason(...ask);
             if (r == null) return;   // やめた（何も記録しない）
-            reason = r;
+            reasons.push(r);
           }
         }
-        const id = doc(collection(db, "time_punches")).id;   // 端末で先に ID を決める（再送で二重にしない）
+        const reason = reasons.join(" ／ ").slice(0, 500);
+        // 端末で先に ID を決める（再送で二重にしない）。最初の出勤だけは決まった ID。
+        const id = (type === "in" && !firstInUsed) ? firstInId : doc(collection(db, "time_punches")).id;
         const item = {
           id, clientAtMs: pressMs,
           f: { email: punchEmail, uid: currentUser.uid, branch: punchBranch, workDate, type,
@@ -997,13 +1030,19 @@
       try {
         for (const item of punchQueue.slice()) {
           if (punchInflight.has(item.id)) continue;
-          let exists = false;
+          let snap = null;
           try {
-            exists = (await getDocFromServer(doc(db, "time_punches", item.id))).exists();
+            snap = await getDocFromServer(doc(db, "time_punches", item.id));
           } catch (e) { break; }   // まだ電波が無い
-          if (exists) {
+          if (snap.exists()) {
             punchQueue = punchQueue.filter(q => q.id !== item.id);
             savePunchQueue();
+            // 同じ ID に別の打刻が先に入っていた（別の端末でその日の最初の出勤を押した等）。
+            //   この打刻は送れないので知らせる（押した時刻が違えば別の打刻）。
+            const c = snap.data().clientAt;
+            if (c && typeof c.toMillis === "function" && c.toMillis() !== item.clientAtMs) {
+              showToast(`${PUNCH_LABEL[item.f.type]} ${punchHM(item.clientAtMs)} は別の端末の打刻と重なり、記録できませんでした。管理者に連絡してください`, "error");
+            }
             continue;
           }
           const ok = await sendPunch(item, true);
@@ -1020,19 +1059,27 @@
     });
 
     // 取り消し（押してから60秒以内）。未送信なら控えから消すだけ。送信済みなら本人の void を足す。
+    //   「記録しました［取り消し］」は10秒で消し、残りの時間は打刻バーに小さく「取り消し」を出す（60秒で消える）。
+    let punchToastTimer = null;
     function showPunchUndo(id, text, until) {
       hidePunchUndo();
       punchUndo = { id, until };
       const el = document.getElementById("punchUndoToast");
       document.getElementById("punchUndoText").textContent = text;
       el.style.display = "flex";
+      document.getElementById("punchUndoMini").style.display = "";
+      punchToastTimer = setTimeout(() => { punchToastTimer = null; el.style.display = "none"; },
+                                   Math.min(PUNCH_TOAST_MS, Math.max(0, until - Date.now())));
       punchUndoTimer = setTimeout(hidePunchUndo, Math.max(0, until - Date.now()));
     }
     function hidePunchUndo() {
       if (punchUndoTimer) { clearTimeout(punchUndoTimer); punchUndoTimer = null; }
+      if (punchToastTimer) { clearTimeout(punchToastTimer); punchToastTimer = null; }
       punchUndo = null;
       const el = document.getElementById("punchUndoToast");
       if (el) el.style.display = "none";
+      const mini = document.getElementById("punchUndoMini");
+      if (mini) mini.style.display = "none";
     }
     window.punchUndoLast = async () => {
       const u = punchUndo;
@@ -1106,9 +1153,10 @@
       else {
         const evs = punchEvents().filter(e => e.workDate === st.session.workDate);
         const inEv = evs.find(e => e.type === "in");
+        const lastIn = evs.filter(e => e.type === "in").pop();   // 再出勤した日は最後の出勤から
         const last = evs[evs.length - 1];
         const prefix = st.session.workDate !== st.today ? `${punchMD(st.session.workDate)} ` : "";
-        if (st.session.phase === "working") text = `${prefix}出勤中 ${punchHM(inEv.ms)}〜`;
+        if (st.session.phase === "working") text = `${prefix}出勤中 ${punchHM(lastIn.ms)}〜`;
         else if (st.session.phase === "break") text = `${prefix}休憩中 ${punchHM(last.ms)}〜`;
         else text = `退勤済み ${punchHM(inEv.ms)}〜${punchHM(last.ms)}`;
       }
@@ -3951,6 +3999,10 @@
     .punch-btn[data-t="out"] { background: #b45309; }
     .punch-btn:disabled { background: #1f2937; color: #4b5563; cursor: default; }
     .punch-warn { flex-basis: 100%; font-size: 12px; font-weight: 700; color: #fcd34d; }
+    .punch-undo-mini {
+      padding: 4px 8px; border-radius: 12px; border: 1px solid #6ee7b7; background: transparent;
+      color: #6ee7b7; font-size: 11px; font-weight: 700; font-family: inherit; cursor: pointer; white-space: nowrap;
+    }
     .punch-undo {
       position: fixed; bottom: 132px; left: 50%; transform: translateX(-50%); z-index: 1001;
       display: flex; align-items: center; gap: 12px; max-width: 94%;
@@ -4038,6 +4090,8 @@
       <button class="punch-btn" data-t="break_end" onclick="punchPress('break_end')" disabled>戻り</button>
       <button class="punch-btn" data-t="out" onclick="punchPress('out')" disabled>退勤</button>
     </div>
+    <!-- 打刻から60秒までの取り消し（記録しました の表示が10秒で消えたあとも、ここから取り消せる） -->
+    <button class="punch-undo-mini" id="punchUndoMini" style="display:none" onclick="punchUndoLast()">取り消し</button>
     <div class="punch-warn" id="punchWarn" style="display:none"></div>
   </div>
   <div id="map"></div>
@@ -4120,7 +4174,7 @@
 <!-- タイムカード（T-1）：退勤時のまとめ（打刻の差をそのまま出す。給与計算の時間とは別物） -->
 <div class="punch-modal" id="punchSummaryModal" style="display:none" onclick="if(event.target===this)closePunchSummary()">
   <div class="punch-modal-box">
-    <div class="punch-modal-title">おつかれさまでした</div>
+    <div class="punch-modal-title">お疲れさまでした♪</div>
     <div class="punch-modal-text punch-summary" id="punchSummaryText"></div>
     <div class="punch-modal-actions">
       <button class="punch-modal-ok" onclick="closePunchSummary()">閉じる</button>

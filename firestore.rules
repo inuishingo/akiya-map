@@ -224,7 +224,9 @@ service cloud.firestore {
     //   事務所打刻（office）は、範囲内（inArea:true）以外は理由が必須。
     //     inArea:false＝範囲外／inArea:null＝位置が取れない・打刻場所が読めない（位置情報の許可を切って素通りさせない）。
     //   直行（direct）は範囲を判定しないので inArea は null、理由は要らない。
-    function selfPunchOk(d) {
+    //   出勤（in）：理由なしで作れるのは、その勤務日の決まった ID（in_{uid}_{workDate}）だけ。
+    //     打刻は追加のみ＝この ID は1日1回しか使えない。2回目以降の出勤（退勤後の再出勤など）は別 ID になり、理由が必須。
+    function selfPunchOk(d, punchId) {
       return d.keys().hasOnly(['email', 'uid', 'branch', 'workDate', 'type', 'at', 'clientAt', 'offline',
                                'geo', 'inArea', 'mode', 'source', 'reason'])
         && d.keys().hasAll(['email', 'uid', 'branch', 'workDate', 'type', 'at', 'clientAt', 'offline',
@@ -243,6 +245,7 @@ service cloud.firestore {
         && (d.mode != 'direct' || d.inArea == null)
         && d.reason is string && d.reason.size() <= 500
         && (d.mode != 'office' || d.inArea == true || d.reason.trim().size() > 0)
+        && (d.type != 'in' || d.reason.trim().size() > 0 || punchId == 'in_' + request.auth.uid + '_' + d.workDate)
         && d.branch == userBranch();
     }
     // 管理者が管理画面で足した打刻（打刻が無い日・障害の日）。理由・足した人・足した時刻が必須。
@@ -279,7 +282,7 @@ service cloud.firestore {
     match /time_punches/{punchId} {
       allow read: if isSignedIn() && punchReadOk();
       allow create: if isSignedIn()
-                    && (selfPunchOk(request.resource.data) || adminPunchOk(request.resource.data));
+                    && (selfPunchOk(request.resource.data, punchId) || adminPunchOk(request.resource.data));
       allow update, delete: if false;
     }
 
