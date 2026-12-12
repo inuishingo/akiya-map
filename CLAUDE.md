@@ -207,6 +207,7 @@ DM送付済みリスト（2025/1/23〜2026/11/19・91便。冊子時代の79便�
 - 打刻直後の「取り消し」トーストは10秒で消え、60秒まではバーの小さい「取り消し」から取り消せる
 - 管理画面の「🕒 勤怠」（T-2b・読むだけ）：月×人の一覧と CSV（UTF-8 BOM・1行1日・ピンだけの日は出さない）。自店だけ、拠点の切替はオーナーのみ。修正（void/add/noBreak）は反映後の値で出し、本人の取り消しは「本人取消」、それ以外は「修正あり」。offline の打刻は「圏外」の印（CSV は範囲外/位置なしの列）。純ロジックは admin.html の `T-2 勤怠 純ロジック` の範囲で、`node scripts/verify-t2-attendance.mjs` で検証
 - 勤怠の修正（T-2c）：一覧の「修正」から取消（void）・追加（add）・休憩なし（noBreak）を time_punch_fixes に足す（理由必須・time_punches は触らない）。rules：修正も管理者が足す打刻も**その店の管理者だけ**（全店扱いでも他店は不可）。void の相手は同じ人・店・勤務日の打刻か add の修正だけ、add・noBreak の相手はその店の人だけ、add の時刻は勤務日の 0:00〜翌日 5:00（JST）
+- アルリットからの取り込み（2026-12 並走分）：`source:'arlit'`・ID `arlit_{uid}_{workDate}_{type}`・geo/inArea は null。勤怠の一覧では区分「アルリット」で位置の印を付けない。HM Cloud は給与に使わない（12月の給与はアルリット）。取り込み・取り消しは `scripts/import-arlit.mjs`（既定 dry-run・元データ CSV はリポジトリの外）。12/1〜12/11 の48件を 2026-12-12 に投入済み
 - 検証：`node scripts/verify-t1-punch.mjs`（純ロジック＋ルール。エミュレータ起動中）。index.html は `?emu=1` でエミュレータ確認（docs/local-dev.md 3-1）
 
 ## 【C-3 保留・申し送り】survey_grids への areaCode 付与

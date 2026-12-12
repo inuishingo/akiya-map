@@ -4735,9 +4735,11 @@
       const breakMin = d.noBreak ? 0 : breaks.reduce((s, x) => s + minutes(x), 0);
       const complete = pairs.length > 0 && openIn == null && openBreak == null && !orphan;
       const workMin = complete ? pairs.reduce((s, x) => s + minutes(x), 0) - breakMin : null;
-      const office = ev.some(e => e.mode === "office"), direct = ev.some(e => e.mode === "direct");
-      const outArea = ev.some(e => e.mode === "office" && e.inArea === false);
-      const noGeo = ev.some(e => e.hasGeo === false);
+      // アルリットから取り込んだ打刻（source:'arlit'）は区分を「アルリット」にし、範囲外・位置なしにしない
+      const arlit = ev.some(e => e.source === "arlit");
+      const office = ev.some(e => e.mode === "office" && e.source !== "arlit"), direct = ev.some(e => e.mode === "direct" && e.source !== "arlit");
+      const outArea = ev.some(e => e.mode === "office" && e.inArea === false && e.source !== "arlit");
+      const noGeo = ev.some(e => e.hasGeo === false && e.source !== "arlit");
       // 圏外＝電波が無いときの打刻（offline）。時刻はスマホの時計なので印を出す（要確認にはしない）
       const offline = ev.some(e => e.offline);
       const issues = [];
@@ -4751,7 +4753,7 @@
       return {
         email: d.email, workDate: d.workDate, ins, bss, bes, outs,
         workMin, breakMin, noBreak: d.noBreak, ongoing: ongoing && (openIn != null || openBreak != null),
-        kind: office && direct ? "事務所・直行" : office ? "事務所" : direct ? "直行" : "",
+        kind: [office ? "事務所" : "", direct ? "直行" : "", arlit ? "アルリット" : ""].filter(Boolean).join("・"),
         area: [outArea ? "範囲外" : "", noGeo ? "位置なし" : "", offline ? "圏外" : ""].filter(Boolean).join("・"),
         reason: [...new Set(d.reasons)].join(" ／ "),   // 同じ理由（管理者が出勤・退勤を同じ理由で足した等）は1回だけ
         fix: d.fixed ? "修正あり" : d.selfUndo ? "本人取消" : "",
@@ -4854,7 +4856,8 @@
           return { id: d.id, email: x.email, workDate: x.workDate, type: x.type,
                    ms: attPunchMs(x.offline, attTsMs(x.at), attTsMs(x.clientAt)),
                    mode: x.mode, inArea: x.inArea, offline: x.offline === true,
-                   hasGeo: x.source === "admin" ? null : x.geo != null,   // 管理者が足した打刻は位置を持たない（位置なしにしない）
+                   // 管理者が足した打刻・アルリットから取り込んだ打刻は位置を持たない（位置なしにしない）
+                   hasGeo: (x.source === "admin" || x.source === "arlit") ? null : x.geo != null,
                    reason: x.reason || "", source: x.source };
         }).filter(p => p.ms != null);
         const fixes = fSnap.docs.map(d => {
@@ -4984,7 +4987,7 @@
     // 書くのは time_punch_fixes だけ（足すだけ）。time_punches は直さない・消さない。理由は必須。
     // 書けるのは表示中の拠点が自店のときだけ（rules も「その店の管理者」だけ。オーナーでも他店は見るだけ）。
     const ATT_TYPE_LABEL = { in: "出勤", break_start: "休憩開始", break_end: "休憩終了", out: "退勤" };
-    const ATT_SRC_LABEL = { app: "アプリ", admin: "管理者が追加", fix: "修正で追加" };
+    const ATT_SRC_LABEL = { app: "アプリ", admin: "管理者が追加", fix: "修正で追加", arlit: "アルリット" };
     let attFix = null;      // { email, name } 修正画面の相手
     let attFixBusy = false;
     function attCanFix() { return !!attData && attData.branch === myBranch; }
@@ -6713,7 +6716,7 @@
       <span class="acct-meta" id="attMeta"></span>
       <button class="sum-xlsx" id="attCsvBtn" onclick="exportAttendanceCsv()" disabled>CSV出力</button>
     </div>
-    <div class="acct-note">時刻は打刻どおり（電波が無いときの打刻は押した時刻）。取消・追加・休憩なしの修正は反映した後の値です。実働＝退勤−出勤−休憩の打刻どおりの差で、休憩の自動控除はしません（給与計算は HM Cloud）。赤＝退勤なし・戻りなし・打刻の順番・打刻なし（ピンあり）、黄＝再出勤・範囲外・位置なし。「圏外」は電波が無いときの打刻で、時刻はスマホの時計の時刻です（CSV は「範囲外/位置なし」の列に入ります）。翌日にかかった時刻は「翌1:10」（CSV は 25:10）。CSV は打刻か修正のある日だけを1行1日で出します。</div>
+    <div class="acct-note">時刻は打刻どおり（電波が無いときの打刻は押した時刻）。取消・追加・休憩なしの修正は反映した後の値です。実働＝退勤−出勤−休憩の打刻どおりの差で、休憩の自動控除はしません（給与計算は HM Cloud）。赤＝退勤なし・戻りなし・打刻の順番・打刻なし（ピンあり）、黄＝再出勤・範囲外・位置なし。「圏外」は電波が無いときの打刻で、時刻はスマホの時計の時刻です（CSV は「範囲外/位置なし」の列に入ります）。翌日にかかった時刻は「翌1:10」（CSV は 25:10）。区分「アルリット」はアルリットの記録から取り込んだ打刻（2026年12月の並走分）で、位置の印は付けません。CSV は打刻か修正のある日だけを1行1日で出します。</div>
     <div class="acct-table-wrap">
       <table class="acct-table att-table">
         <thead><tr><th>日付</th><th>出勤</th><th>休憩開始</th><th>休憩終了</th><th>退勤</th><th>実働</th><th>区分</th><th>範囲外/位置なし</th><th>ピン</th><th>理由</th><th>修正</th><th>要確認</th><th></th></tr></thead>
