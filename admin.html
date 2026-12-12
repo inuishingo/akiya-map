@@ -4746,12 +4746,12 @@
       const createOpenBtn = document.getElementById("acctCreateOpenBtn");
       createOpenBtn.disabled = acctLoading || acctBusyUid !== null || !acctCreatableDomains().length;
       if (acctLoading && !acctRows.length) {
-        body.innerHTML = `<tr><td colspan="6" class="acct-empty">読み込み中…</td></tr>`;
+        body.innerHTML = `<tr><td colspan="7" class="acct-empty">読み込み中…</td></tr>`;
         meta.textContent = "";
         return;
       }
       if (!acctRows.length) {
-        body.innerHTML = `<tr><td colspan="6" class="acct-empty">アカウントがありません</td></tr>`;
+        body.innerHTML = `<tr><td colspan="7" class="acct-empty">アカウントがありません</td></tr>`;
         meta.textContent = "";
         return;
       }
@@ -4788,6 +4788,7 @@
           + `<td>${escAttr(r.email)}</td>`
           + `<td>${escAttr(r.branch)}</td>`
           + `<td>${r.disabled ? `<span class="acct-badge off">無効</span>` : `<span class="acct-badge on">有効</span>`}</td>`
+          + `<td>${acctPunchCell(r, busy)}</td>`
           + `<td>${escAttr(acctFmtTime(r.lastSignInTime))}</td>`
           + `<td class="acct-op-cell">${btn}</td>`
           + `</tr>`;
@@ -4876,6 +4877,61 @@
       await loadAccounts();
     };
 
+    // ── T-2a：打刻区分（displayNames/{email}.punchType）─────────
+    //   listAccounts は punchType を返さないので、displayNames を直接読む（読取は全員可）。
+    //   書くのは punchType だけ（rules も punchType 以外の変更は拒否）。操作範囲は氏名の ✏️ と同じ：
+    //   全店扱い（乾）は全店、それ以外の管理者は自店だけ（rules の zoneBranchOk(dnBranch(..)) と同じ判定）。
+    //   displayNames が無いアカウントは作れない（rules で create 不可）ので選べなくする。
+    const ACCT_PUNCH_TYPES = [["office", "事務所打刻"], ["direct", "直行打刻"], ["none", "打刻なし"]];
+    let acctPunch = new Map();   // email → punchType（"office"|"direct"|"none"。未設定・不明は "none"）。displayNames が無い email は入れない
+    async function loadAcctPunchTypes() {
+      const m = new Map();
+      try {
+        const snap = await getDocs(collection(db, "displayNames"));
+        snap.forEach(d => {
+          const t = d.data().punchType;
+          m.set(d.id, (t === "office" || t === "direct") ? t : "none");
+        });
+      } catch (e) {
+        console.error("displayNames（打刻区分）", e);
+        showToast("打刻区分の読み込みに失敗しました（" + e.message + "）", "error");
+      }
+      acctPunch = m;
+    }
+    function acctPunchCell(r, busy) {
+      const me = auth.currentUser;
+      if (acctBusyUid === r.uid && acctBusyAction === "punch") return `<span class="acct-saving">保存中…</span>`;
+      const cur = acctPunch.get(r.email);
+      if (cur == null) return `<span class="acct-why" title="氏名の登録がありません（スクリプト対応）">—</span>`;
+      const otherBranch = !(me && acctIsAllStore(me.email)) && r.branch !== acctMyBranch();
+      const tip = otherBranch ? "他店のアカウント" : "打刻区分を変更";
+      const opts = ACCT_PUNCH_TYPES.map(([v, l]) => `<option value="${v}" ${v === cur ? "selected" : ""}>${l}</option>`).join("");
+      return `<select class="acct-punch" data-uid="${escAttr(r.uid)}" title="${tip}" ${otherBranch || busy ? "disabled" : ""}`
+        + ` onchange="setAcctPunchType(this.dataset.uid, this.value)">${opts}</select>`;
+    }
+    window.setAcctPunchType = async (uid, value) => {
+      if (!isAdminUser || acctBusyUid || acctLoading) { renderAccountTable(); return; }
+      const r = acctRows.find(x => x.uid === uid);
+      const label = (ACCT_PUNCH_TYPES.find(([v]) => v === value) || [])[1];
+      if (!r || !label || !acctPunch.has(r.email)) { renderAccountTable(); return; }
+      if (acctPunch.get(r.email) === value) return;
+      acctBusyUid = r.uid;
+      acctBusyAction = "punch";
+      renderAccountTable();
+      try {
+        await updateDoc(doc(db, "displayNames", r.email), { punchType: value });
+        acctPunch.set(r.email, value);
+        showToast(`${r.displayName || r.email} の打刻区分を「${label}」にしました`);
+      } catch (e) {
+        console.error("punchType", e);
+        showToast("打刻区分の変更に失敗しました（" + e.message + "）", "error");
+      } finally {
+        acctBusyUid = null;
+        acctBusyAction = null;
+        renderAccountTable();   // 失敗時は元の値に戻して描き直す
+      }
+    };
+
     async function loadAccounts() {
       acctLoading = true;
       renderAccountTable();
@@ -4884,6 +4940,7 @@
       try {
         const res = await callListAccounts();
         acctRows = Array.isArray(res.data) ? res.data : [];
+        await loadAcctPunchTypes();
       } catch (e) {
         console.error("listAccounts", e);
         showToast("アカウント一覧の取得に失敗しました（" + e.message + "）", "error");
@@ -5754,6 +5811,8 @@
     /* 押せないボタンは色を抜いて、見た目だけで押せる/押せないが分かるようにする */
     .acct-op:disabled { background:#f1f5f9; color:#cbd5e1; border-color:#e2e8f0; cursor:not-allowed; }
     .acct-why { margin-left:6px; font-size:11px; color:#94a3b8; }
+    .acct-punch { font-size:12px; padding:2px 4px; border:1px solid #cbd5e1; border-radius:6px; background:#fff; font-family:inherit; }
+    .acct-punch:disabled { background:#f1f5f9; color:#94a3b8; }
     /* U-2：新規作成・PW再発行・発行結果パネル */
     .acct-op.reset { margin-left:6px; }
     /* 色は押せる時だけ付ける。.acct-op.reset に直接色を書くと .acct-op:disabled と詳細度が同じで後勝ちになり、
@@ -6264,7 +6323,7 @@
     <div class="acct-note">無効化するとログインできなくなります。過去のピン・グリッド・担当者名は残ります。アカウントの削除はこの画面では扱いません。<br>管理者アカウントのパスワード再発行はこの画面では行いません（スクリプト対応）。管理者アカウントの無効化／再有効化はオーナーのみ行えます。自分のパスワードは「PW変更」から変更できます。</div>
     <div class="acct-table-wrap">
       <table class="acct-table">
-        <thead><tr><th>氏名</th><th>メール</th><th>拠点</th><th>状態</th><th>最終ログイン</th><th>操作</th></tr></thead>
+        <thead><tr><th>氏名</th><th>メール</th><th>拠点</th><th>状態</th><th>打刻区分</th><th>最終ログイン</th><th>操作</th></tr></thead>
         <tbody id="acctTableBody"></tbody>
       </table>
     </div>
