@@ -18,7 +18,7 @@
     import { getAuth, connectAuthEmulator, signInWithEmailAndPassword, signOut, onAuthStateChanged,
              EmailAuthProvider, reauthenticateWithCredential, updatePassword }
       from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
-    import { getFirestore, connectFirestoreEmulator, collection, getDocs, getDoc, addDoc, updateDoc, deleteDoc, doc, deleteField, onSnapshot, query, where, orderBy, runTransaction, serverTimestamp, setDoc, writeBatch, arrayUnion, documentId }
+    import { getFirestore, connectFirestoreEmulator, collection, getDocs, getDoc, addDoc, updateDoc, deleteDoc, doc, deleteField, onSnapshot, query, where, orderBy, runTransaction, serverTimestamp, setDoc, writeBatch, arrayUnion, documentId, Timestamp }
       from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
     import { getFunctions, connectFunctionsEmulator, httpsCallable }
       from "https://www.gstatic.com/firebasejs/10.12.0/firebase-functions.js";
@@ -4700,7 +4700,7 @@
         const d = day(p.email, p.workDate);
         if (p.source === "admin") d.fixed = true;
         if (voided.has(p.id)) continue;
-        d.events.push({ type: p.type, ms: p.ms, mode: p.mode, inArea: p.inArea, hasGeo: p.hasGeo, offline: !!p.offline, source: p.source });
+        d.events.push({ id: p.id, type: p.type, ms: p.ms, mode: p.mode, inArea: p.inArea, hasGeo: p.hasGeo, offline: !!p.offline, source: p.source });
         if (p.reason && p.reason.trim()) d.reasons.push(p.reason.trim());
       }
       for (const f of fixes) {
@@ -4709,7 +4709,7 @@
         if (self) d.selfUndo = true; else d.fixed = true;
         if (!self && f.reason && f.reason.trim()) d.reasons.push("［修正］" + f.reason.trim());
         if (f.action === "add" && !voided.has(f.id) && ATT_TYPES.includes(f.type) && f.ms != null) {
-          d.events.push({ type: f.type, ms: f.ms, mode: null, inArea: null, hasGeo: null, source: "fix" });
+          d.events.push({ id: f.id, type: f.type, ms: f.ms, mode: null, inArea: null, hasGeo: null, source: "fix" });
         }
         if (f.action === "noBreak") d.noBreak = true;
       }
@@ -4774,6 +4774,17 @@
     function attCsvText(rows) {
       return "﻿" + [ATT_CSV_HEAD, ...rows].map(r => r.map(attCsvCell).join(",")).join("\r\n") + "\r\n";
     }
+    // 修正で足す打刻の時刻（T-2c）。hm は "HH:MM"、nextDay は翌日（0:00〜4:59）。
+    //   勤務日の 0:00〜翌日 5:00（JST）の外は null（rules の fixAtOk と同じ範囲）。
+    function attFixAtMs(workDate, hm, nextDay) {
+      if (!/^[0-9]{2}:[0-9]{2}$/.test(hm || "")) return null;
+      const h = Number(hm.slice(0, 2)), m = Number(hm.slice(3));
+      if (h > 23 || m > 59) return null;
+      const lo = attDayStart(workDate);
+      if (Number.isNaN(lo)) return null;
+      const ms = lo + (nextDay ? ATT_DAY_MS : 0) + h * 3600000 + m * 60000;
+      return ms >= lo && ms < lo + ATT_DAY_MS + ATT_ROLLOVER_HOUR * 3600000 ? ms : null;
+    }
     // ── ここまで T-2 勤怠 純ロジック
 
     let attData = null;     // 直近に読んだ月 { branch, month, people: [{email, name, punchType, rows[]}] }
@@ -4809,7 +4820,7 @@
       const sel = document.getElementById("attBranch");
       const branch = attIsOwner() ? (sel.value || myBranch) : myBranch;
       document.getElementById("attMeta").textContent = "読み込み中…";
-      document.getElementById("attBody").innerHTML = `<tr><td colspan="12" class="sum-dim">読み込み中…</td></tr>`;
+      document.getElementById("attBody").innerHTML = `<tr><td colspan="13" class="sum-dim">読み込み中…</td></tr>`;
       document.getElementById("attCsvBtn").disabled = true;
       attData = null;
       try {
@@ -4893,7 +4904,7 @@
         if (gen !== attGen) return;
         console.error("勤怠の読み込み", e);
         document.getElementById("attMeta").textContent = "読み込みに失敗しました（" + e.message + "）";
-        document.getElementById("attBody").innerHTML = `<tr><td colspan="12" class="sum-dim">読み込みに失敗しました</td></tr>`;
+        document.getElementById("attBody").innerHTML = `<tr><td colspan="13" class="sum-dim">読み込みに失敗しました</td></tr>`;
       }
     }
     window.loadAttendance = loadAttendance;
@@ -4909,14 +4920,17 @@
       const t = (list, wd) => list.map(ms => attHM(ms, wd, false)).join(" / ");
       const dur = m => m == null ? "" : `${Math.floor(m / 60)}:${String(m % 60).padStart(2, "0")}`;
       let issueDays = 0, html = "";
+      const canFix = attCanFix();
       for (const p of attData.people) {
         const rows = onlyIssues ? p.rows.filter(r => r.issues.length) : p.rows;
         issueDays += p.rows.filter(r => r.issues.length).length;
         if (onlyIssues && !rows.length) continue;
         const workDays = p.rows.filter(r => r.ins.length).length;
         const total = p.rows.reduce((s, r) => s + (r.workMin || 0), 0);
-        html += `<tr class="att-person"><td colspan="12">${escAttr(p.name)}<span class="att-sub">${escAttr(p.email)}・${p.punchType}・出勤 ${workDays}日・実働 ${dur(total)}（打刻どおりの合計・退勤のある日だけ）</span></td></tr>`;
-        if (!rows.length) { html += `<tr><td colspan="12" class="sum-dim">この月の打刻・ピンはありません</td></tr>`; continue; }
+        html += `<tr class="att-person"><td colspan="13">${escAttr(p.name)}<span class="att-sub">${escAttr(p.email)}・${p.punchType}・出勤 ${workDays}日・実働 ${dur(total)}（打刻どおりの合計・退勤のある日だけ）</span>`
+          + (canFix ? `<button class="att-fix-btn" data-email="${escAttr(p.email)}" onclick="openAttFix(this.dataset.email, '')">＋日付を選んで修正</button>` : "")
+          + `</td></tr>`;
+        if (!rows.length) { html += `<tr><td colspan="13" class="sum-dim">この月の打刻・ピンはありません</td></tr>`; continue; }
         for (const r of rows) {
           const wd = r.workDate;
           const dow = "日月火水木金土"[new Date(attDayStart(wd) + ATT_JST_MS).getUTCDay()];
@@ -4933,12 +4947,14 @@
             + `<td class="num">${r.pins || ""}</td>`
             + `<td class="att-reason">${escAttr(r.reason)}</td>`
             + `<td>${r.fix}</td>`
-            + `<td class="att-issue">${escAttr(r.issues.join("・"))}</td></tr>`;
+            + `<td class="att-issue">${escAttr(r.issues.join("・"))}</td>`
+            + `<td>${canFix ? `<button class="att-fix-btn" data-email="${escAttr(p.email)}" data-wd="${wd}" onclick="openAttFix(this.dataset.email, this.dataset.wd)">修正</button>` : ""}</td></tr>`;
         }
       }
       const pc = attData.people.length;
-      document.getElementById("attMeta").textContent = `${attData.branch}・${attData.month}｜${pc}人｜要確認 ${issueDays}日`;
-      document.getElementById("attBody").innerHTML = html || `<tr><td colspan="12" class="sum-dim">${onlyIssues ? "要確認の日はありません" : "対象の人がいません"}</td></tr>`;
+      document.getElementById("attMeta").textContent = `${attData.branch}・${attData.month}｜${pc}人｜要確認 ${issueDays}日`
+        + (canFix ? "" : "｜他店は見るだけ（修正はその店の管理者）");
+      document.getElementById("attBody").innerHTML = html || `<tr><td colspan="13" class="sum-dim">${onlyIssues ? "要確認の日はありません" : "対象の人がいません"}</td></tr>`;
       document.getElementById("attCsvBtn").disabled = !pc;
     }
     window.renderAttendance = renderAttendance;
@@ -4963,6 +4979,111 @@
       setTimeout(() => URL.revokeObjectURL(a.href), 1000);
       showToast(`CSV を出力しました（${rows.length}行）`);
     };
+
+    // ===== 勤怠の修正（T-2c）=====
+    // 書くのは time_punch_fixes だけ（足すだけ）。time_punches は直さない・消さない。理由は必須。
+    // 書けるのは表示中の拠点が自店のときだけ（rules も「その店の管理者」だけ。オーナーでも他店は見るだけ）。
+    const ATT_TYPE_LABEL = { in: "出勤", break_start: "休憩開始", break_end: "休憩終了", out: "退勤" };
+    const ATT_SRC_LABEL = { app: "アプリ", admin: "管理者が追加", fix: "修正で追加" };
+    let attFix = null;      // { email, name } 修正画面の相手
+    let attFixBusy = false;
+    function attCanFix() { return !!attData && attData.branch === myBranch; }
+    function attFixPerson() { return attData && attFix ? attData.people.find(p => p.email === attFix.email) : null; }
+
+    window.openAttFix = (email, workDate) => {
+      if (!isAdminUser || !attCanFix()) return;
+      const p = attData.people.find(x => x.email === email);
+      if (!p) return;
+      attFix = { email, name: p.name };
+      const dt = document.getElementById("attFixDate");
+      const [y, m] = attData.month.split("-").map(Number);
+      dt.min = attData.month + "-01";
+      dt.max = attData.month + "-" + String(new Date(Date.UTC(y, m, 0)).getUTCDate()).padStart(2, "0");
+      dt.value = workDate || "";
+      document.getElementById("attFixReason").value = "";
+      document.getElementById("attFixTime").value = "";
+      document.getElementById("attFixNext").checked = false;
+      document.getElementById("attFixModal").style.display = "flex";
+      renderAttFix();
+    };
+    window.closeAttFix = () => {
+      if (attFixBusy) return;
+      document.getElementById("attFixModal").style.display = "none";
+      attFix = null;
+    };
+    function renderAttFix() {
+      const p = attFixPerson();
+      if (!p) return;
+      const wd = document.getElementById("attFixDate").value;
+      const okDate = /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(wd) && wd.slice(0, 7) === attData.month;
+      document.getElementById("attFixTitle").textContent = `✏️ 打刻の修正：${p.name}`;
+      const list = document.getElementById("attFixList");
+      const d = okDate ? p.days.get(wd) : null;
+      const evs = d ? d.events : [];
+      if (!okDate) list.innerHTML = `<div class="sum-dim">勤務日を選んでください（${attData.month} の日付）</div>`;
+      else if (!evs.length) list.innerHTML = `<div class="sum-dim">この日の打刻はありません</div>`;
+      else list.innerHTML = evs.map(e => {
+        const marks = [e.mode === "office" && e.inArea === false ? "範囲外" : "", e.hasGeo === false ? "位置なし" : "", e.offline ? "圏外" : ""].filter(Boolean).join("・");
+        return `<div class="att-fix-ev"><b>${ATT_TYPE_LABEL[e.type] || escAttr(e.type)} ${attHM(e.ms, wd, false)}</b>`
+          + `<span class="att-sub">${ATT_SRC_LABEL[e.source] || escAttr(e.source || "")}${marks ? "・" + marks : ""}</span>`
+          + `<button data-id="${escAttr(e.id)}" ${attFixBusy ? "disabled" : ""} onclick="attFixVoid(this.dataset.id)">この打刻を取消</button></div>`;
+      }).join("");
+      const nb = !!(d && d.noBreak);
+      const nbBtn = document.getElementById("attFixNoBreakBtn");
+      nbBtn.disabled = attFixBusy || !okDate || nb;
+      document.getElementById("attFixNoBreakNote").textContent = nb ? "この日はすでに「休憩なし」です" : "";
+      document.getElementById("attFixAddBtn").disabled = attFixBusy || !okDate;
+    }
+    window.renderAttFix = renderAttFix;
+
+    // 修正を1件足す。確認 → time_punch_fixes に add → 一覧を読み直す（画面は開いたまま＝続けて直せる）
+    async function attFixWrite(action, extra, summary) {
+      const p = attFixPerson();
+      const wd = document.getElementById("attFixDate").value;
+      if (!p || attFixBusy || !attCanFix() || !wd) return;
+      const reason = document.getElementById("attFixReason").value.trim();
+      if (!reason) { showToast("理由を書いてください（必須）", "error"); document.getElementById("attFixReason").focus(); return; }
+      if (reason.length > 500) { showToast("理由は500文字までです", "error"); return; }
+      if (!confirm(`${p.name}・${wd} に「${summary}」の修正を記録します。\n理由：${reason}\n\n元の打刻は消えずに残ります。記録した修正は消せません（直すときは修正をもう1件足します）。`)) return;
+      attFixBusy = true;
+      renderAttFix();
+      try {
+        await addDoc(collection(db, "time_punch_fixes"), {
+          email: p.email, branch: attData.branch, workDate: wd, action,
+          target: null, type: null, at: null, ...extra,
+          reason, by: String(auth.currentUser.email || "").toLowerCase(), createdAt: serverTimestamp(),
+        });
+        showToast(`修正を記録しました（${summary}）`);
+        document.getElementById("attFixReason").value = "";
+        document.getElementById("attFixTime").value = "";
+        document.getElementById("attFixNext").checked = false;
+        attFixBusy = false;
+        await loadAttendance();
+      } catch (e) {
+        console.error("time_punch_fixes", e);
+        showToast("修正の記録に失敗しました（" + e.message + "）", "error");
+      } finally {
+        attFixBusy = false;
+        renderAttFix();
+      }
+    }
+    window.attFixVoid = (id) => {
+      const p = attFixPerson(), wd = document.getElementById("attFixDate").value;
+      const d = p && p.days.get(wd);
+      const e = d && d.events.find(x => x.id === id);
+      if (!e) return;
+      attFixWrite("void", { target: id }, `${ATT_TYPE_LABEL[e.type] || e.type} ${attHM(e.ms, wd, false)} を取消`);
+    };
+    window.attFixAdd = () => {
+      const wd = document.getElementById("attFixDate").value;
+      const type = document.getElementById("attFixType").value;
+      const hm = document.getElementById("attFixTime").value;
+      const next = document.getElementById("attFixNext").checked;
+      const ms = attFixAtMs(wd, hm, next);
+      if (ms == null) { showToast("時刻を入れてください（翌日は 0:00〜4:59 まで）", "error"); return; }
+      attFixWrite("add", { type, at: Timestamp.fromMillis(ms) }, `${ATT_TYPE_LABEL[type]} ${attHM(ms, wd, false)} を追加`);
+    };
+    window.attFixNoBreak = () => attFixWrite("noBreak", {}, "休憩なし");
 
     // ===== アカウント管理（U-1 / U-2）— 管理者専用 =====
     // U-1：一覧・無効化・再有効化。U-2：調査員の新規作成・パスワード再発行。
@@ -6107,6 +6228,15 @@
     .att-table td.att-issue { color:#b91c1c; font-weight:700; font-size:11px; }
     .att-table tr.att-warn td.att-issue { color:#92400e; }   /* 黄色の行（再出勤・範囲外・位置なし）は濃い黄土色 */
     .att-sub { margin-left:8px; font-size:11px; font-weight:400; color:#64748b; }
+    .att-fix-btn { font-size:11px; padding:2px 8px; margin-left:8px; border:1px solid #cbd5e1; border-radius:6px; background:#fff; color:#1e293b; cursor:pointer; font-weight:400; }
+    .att-fix-box { width:min(560px,100%); max-height:calc(100vh - 32px); overflow:auto; }
+    .att-fix-sec { margin:12px 0 4px; font-size:12px; font-weight:700; color:#334155; }
+    .att-fix-ev { display:flex; align-items:center; gap:8px; padding:4px 0; border-bottom:1px solid #f1f5f9; font-size:13px; }
+    .att-fix-ev .att-sub { margin-left:0; }
+    .att-fix-ev button, #attFixAddBtn, #attFixNoBreakBtn { margin-left:auto; font-size:12px; padding:3px 10px; border:1px solid #cbd5e1; border-radius:6px; background:#fff; cursor:pointer; }
+    #attFixAddBtn, #attFixNoBreakBtn { margin-left:0; }
+    .att-fix-box button:disabled { color:#94a3b8; cursor:default; }
+    #attFixReason { width:100%; min-height:56px; box-sizing:border-box; font-size:13px; padding:6px; border:1px solid #cbd5e1; border-radius:6px; font-family:inherit; }
     .att-offline { font-size:10px; padding:0 4px; border:1px solid #94a3b8; border-radius:4px; color:#475569; background:#fff; }
     .acct-meta { font-size:12px; color:#475569; }
     .acct-note { font-size:11px; color:#64748b; }
@@ -6586,11 +6716,34 @@
     <div class="acct-note">時刻は打刻どおり（電波が無いときの打刻は押した時刻）。取消・追加・休憩なしの修正は反映した後の値です。実働＝退勤−出勤−休憩の打刻どおりの差で、休憩の自動控除はしません（給与計算は HM Cloud）。赤＝退勤なし・戻りなし・打刻の順番・打刻なし（ピンあり）、黄＝再出勤・範囲外・位置なし。「圏外」は電波が無いときの打刻で、時刻はスマホの時計の時刻です（CSV は「範囲外/位置なし」の列に入ります）。翌日にかかった時刻は「翌1:10」（CSV は 25:10）。CSV は打刻か修正のある日だけを1行1日で出します。</div>
     <div class="acct-table-wrap">
       <table class="acct-table att-table">
-        <thead><tr><th>日付</th><th>出勤</th><th>休憩開始</th><th>休憩終了</th><th>退勤</th><th>実働</th><th>区分</th><th>範囲外/位置なし</th><th>ピン</th><th>理由</th><th>修正</th><th>要確認</th></tr></thead>
+        <thead><tr><th>日付</th><th>出勤</th><th>休憩開始</th><th>休憩終了</th><th>退勤</th><th>実働</th><th>区分</th><th>範囲外/位置なし</th><th>ピン</th><th>理由</th><th>修正</th><th>要確認</th><th></th></tr></thead>
         <tbody id="attBody"></tbody>
       </table>
     </div>
     <div class="kouzu-modal-actions"><button class="kouzu-cancel" onclick="closeAttendance()">閉じる</button></div>
+  </div>
+</div>
+
+<!-- 勤怠の修正（T-2c・管理者専用）。time_punch_fixes に足すだけ。理由必須 -->
+<div id="attFixModal" class="kouzu-modal" style="display:none">
+  <div class="kouzu-modal-box att-fix-box">
+    <div class="kouzu-modal-title" id="attFixTitle">✏️ 打刻の修正</div>
+    <div class="sum-ctl">勤務日 <input type="date" id="attFixDate" onchange="renderAttFix()"></div>
+    <div class="att-fix-sec">この日の打刻（取消すと一覧から外れます。元の記録は残ります）</div>
+    <div id="attFixList"></div>
+    <div class="att-fix-sec">打刻を追加</div>
+    <div class="sum-ctl">
+      <select id="attFixType"><option value="in">出勤</option><option value="break_start">休憩開始</option><option value="break_end">休憩終了</option><option value="out" selected>退勤</option></select>
+      <input type="time" id="attFixTime">
+      <label><input type="checkbox" id="attFixNext"> 翌日（0:00〜4:59）</label>
+      <button id="attFixAddBtn" onclick="attFixAdd()">追加する</button>
+    </div>
+    <div class="att-fix-sec">休憩</div>
+    <div class="sum-ctl"><button id="attFixNoBreakBtn" onclick="attFixNoBreak()">休憩なしにする</button><span class="att-sub" id="attFixNoBreakNote"></span></div>
+    <div class="att-fix-sec">理由（必須・どの修正にも付きます）</div>
+    <textarea id="attFixReason" maxlength="500" placeholder="例：退勤忘れ。LINEで 17:00 と報告"></textarea>
+    <div class="acct-note">修正は記録を足すだけで、元の打刻は消えません。記録した修正も消せないので、間違えたときは「取消」をもう1件足して直します。時刻の直しは「取消」と「追加」の2件で行います。</div>
+    <div class="kouzu-modal-actions"><button class="kouzu-cancel" onclick="closeAttFix()">閉じる</button></div>
   </div>
 </div>
 

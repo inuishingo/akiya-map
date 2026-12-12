@@ -269,7 +269,7 @@ service cloud.firestore {
         && geoOk(d.geo)
         && (d.inArea == null || d.inArea is bool)
         && d.reason is string && d.reason.trim().size() > 0 && d.reason.size() <= 500
-        && zoneBranchOk(d.branch);
+        && d.branch == userBranch();   // その店の管理者だけ（全店扱いでも他店には足せない。T-2c で修正とそろえた）
     }
     // 読める人：本人（email が自分）／自店の管理者。
     //   resource == null（まだ無い doc の get）は読ませる。電波が戻った時の再送で
@@ -312,6 +312,27 @@ service cloud.firestore {
     //   void ＝ target の打刻を無効にする（type・at は null）
     //   add  ＝ type・at の打刻を足す（target は null）
     //   noBreak ＝ その日は休憩が取れなかった印（target・type・at は null）
+    //   書けるのは「その店の管理者」だけ（全店扱いの管理者でも他店は直せない。T-2c）。
+    //   void の相手は、同じ人・同じ店・同じ勤務日の打刻か、add の修正（足し間違いの取り消し）だけ。
+    //   add・noBreak の相手は、その店の人（displayNames の拠点）だけ。add の時刻は勤務日の 0:00〜翌日 5:00（JST）。
+    function fixSameDay(t, d) {
+      return t.email == d.email && t.branch == d.branch && t.workDate == d.workDate;
+    }
+    function fixTargetOk(d) {
+      let pp = /databases/$(database)/documents/time_punches/$(d.target);
+      let fp = /databases/$(database)/documents/time_punch_fixes/$(d.target);
+      return exists(pp)
+        ? fixSameDay(get(pp).data, d)
+        : (exists(fp) && get(fp).data.action == 'add' && fixSameDay(get(fp).data, d));
+    }
+    function fixPersonOk(d) {
+      let dn = /databases/$(database)/documents/displayNames/$(d.email);
+      return exists(dn) && dnBranch(d.email, get(dn).data) == d.branch;
+    }
+    function fixAtOk(d) {
+      let day = timestamp.date(int(d.workDate[0:4]), int(d.workDate[5:7]), int(d.workDate[8:10])) - duration.value(9, 'h');
+      return d.at >= day && d.at < day + duration.value(29, 'h');
+    }
     function adminFixOk(d) {
       return isAdmin()
         && d.keys().hasOnly(['email', 'branch', 'workDate', 'action', 'target', 'type', 'at', 'reason', 'by', 'createdAt'])
@@ -325,7 +346,9 @@ service cloud.firestore {
         && (d.action != 'void' || (d.target is string && d.target.size() > 0 && d.type == null && d.at == null))
         && (d.action != 'add' || (d.target == null && punchTypeOk(d.type) && d.at is timestamp))
         && (d.action != 'noBreak' || (d.target == null && d.type == null && d.at == null))
-        && zoneBranchOk(d.branch);
+        && d.branch == userBranch()
+        && (d.action == 'void' ? fixTargetOk(d) : fixPersonOk(d))
+        && (d.action != 'add' || fixAtOk(d));
     }
     match /time_punch_fixes/{fixId} {
       allow read: if isSignedIn() && punchReadOk();
