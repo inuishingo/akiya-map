@@ -199,7 +199,7 @@ DM送付済みリスト（2025/1/23〜2026/11/19・91便。冊子時代の79便�
 - `time_punches`：`email`(小文字)・`uid`・`branch`・`workDate`(JST・出勤の日を休憩/戻り/退勤が引き継ぐ)・`type`(in/break_start/break_end/out)・`at`(serverTimestamp)・`clientAt`・`offline`・`geo`({lat,lng,accuracyM}|null)・`inArea`(true/false/null)・`mode`・`source`(app/admin)・`reason`。source:admin は `by`・`createdAt` も持つ
 - `time_punch_fixes`：`email`・`branch`・`workDate`・`action`(void/add/noBreak)・`target`・`type`・`at`・`reason`(必須)・`by`・`createdAt`。本人は自分の打刻の void を at から60秒以内だけ作れる
 - **両方とも update/delete は管理者も含めて不可**（労働時間の記録）。直しは fix を足す
-- `punch_sites/{branch}`：`{lat, lng, radiusM}`。office の人だけ距離で判定。範囲外は理由つきで `inArea:false` として記録する（止めない）
+- `punch_sites/{branch}`：`{lat, lng, radiusM}`。office の人だけ距離で判定。**office は範囲内（`inArea:true`）以外は理由必須**（範囲外＝`inArea:false`／位置が取れない・打刻場所が読めない＝`inArea:null`。rules でも強制）。direct は判定せず理由も不要
 - `offline:true` の打刻は `at` がサーバー到着時刻なので、時刻は `clientAt` を使う（index.html の表示もそうしている）
 - 給与・休憩控除・残業の計算はここに置かない（HM Cloud の仕事）。時給・給与額などお金の情報はコードにもデータにも入れない（public）
 - 日またぎ：出勤した翌日の 5:00（JST）までは同じ勤務。同じ勤務日の再出勤はできない

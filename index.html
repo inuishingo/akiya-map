@@ -778,6 +778,7 @@
       setH();
       renderPunch();
       punchTimer = setInterval(renderPunch, 30000);   // 日付・5時の切り替わりを画面に反映する
+      if (punchMode === "office") loadPunchSite();   // 先読み（待たない）
       await loadPunches();
       syncPunchQueue();
     }
@@ -847,26 +848,38 @@
         } catch (e) { fin(null); }
       });
     }
+    // 打刻場所。ログイン時に先読みし、端末にも控える（電波がない時の打刻で「読めない」にしないため）。
+    const punchSiteKey = () => "punchSite:" + punchBranch;
     async function loadPunchSite() {
       if (punchSite !== undefined) return punchSite;
       try {
         const s = await getDoc(doc(db, "punch_sites", punchBranch));
         const d = s.exists() ? s.data() : null;
-        punchSite = (d && Number.isFinite(d.lat) && Number.isFinite(d.lng)) ? d : null;
+        punchSite = (d && Number.isFinite(d.lat) && Number.isFinite(d.lng))
+          ? { lat: d.lat, lng: d.lng, radiusM: Number(d.radiusM) || 100 } : null;
+        try { localStorage.setItem(punchSiteKey(), JSON.stringify(punchSite)); } catch (e) {}
       } catch (e) {
-        return null;   // 読めなかった時は今回だけ未設定扱い（次の打刻で読み直す）
+        // 読めなかった時は端末の控えを使う（控えも無ければ今回だけ「読めない」。次の打刻で読み直す）
+        try {
+          const c = JSON.parse(localStorage.getItem(punchSiteKey()) || "null");
+          if (c && Number.isFinite(c.lat) && Number.isFinite(c.lng)) return c;
+        } catch (e2) {}
+        return null;
       }
       return punchSite;
     }
 
-    // 範囲外の確認。理由を書いて打刻するなら理由の文字列、やめるなら null。
-    function askOutOfAreaReason(distM) {
+    // 事務所打刻で「範囲内」と言えないとき（範囲外・位置なし・打刻場所が読めない）の確認。
+    //   理由を書いて打刻するなら理由の文字列、やめるなら null。理由なしでは打刻させない（rules も同じ）。
+    function askPunchReason(title, detail, note) {
       return new Promise(resolve => {
         const m = document.getElementById("punchAreaModal");
         const ta = document.getElementById("punchAreaReason");
         const ok = document.getElementById("punchAreaOk");
         const cancel = document.getElementById("punchAreaCancel");
-        document.getElementById("punchAreaDist").textContent = `事務所から約${Math.round(distM)}m 離れています。`;
+        document.getElementById("punchAreaTitle").textContent = title;
+        document.getElementById("punchAreaDist").textContent = detail;
+        document.getElementById("punchAreaNote").textContent = note;
         ta.value = "";
         ok.disabled = true;
         m.style.display = "flex";
@@ -894,16 +907,35 @@
         const workDate = type === "in" ? punchYmd(pressMs) : st.session.workDate;
         const geo = await punchGetGeo();
         let inArea = null, reason = "";
-        if (punchMode === "office" && geo) {
-          const site = await loadPunchSite();
-          if (site) {
-            const dist = distanceM(site.lat, site.lng, geo.lat, geo.lng);
-            inArea = dist <= (Number(site.radiusM) || 100);
-            if (!inArea) {
-              const r = await askOutOfAreaReason(dist);
-              if (r == null) return;   // やめた（何も記録しない）
-              reason = r;
+        // 事務所打刻：範囲内（inArea:true）と確かめられたときだけ確認なしで記録する。
+        //   範囲外は inArea:false、位置なし・打刻場所が読めないときは inArea:null で、どれも理由が必須
+        //   （位置情報の許可を切って範囲チェックを素通りさせないため）。直行打刻は判定しない（inArea:null・確認なし）。
+        if (punchMode === "office") {
+          let ask = null;
+          if (!geo) {
+            ask = ["位置情報が取れませんでした",
+                   "位置情報の許可と電波を確かめてください。",
+                   "このまま打刻する場合は理由を書いてください。位置なしの印が付き、管理者が確認します。"];
+          } else {
+            const site = await loadPunchSite();
+            if (!site) {
+              ask = ["打刻場所を確認できませんでした",
+                     "事務所の位置が読めないため、範囲の内か外かを判定できません。",
+                     "このまま打刻する場合は理由を書いてください。管理者が確認します。"];
+            } else {
+              const dist = distanceM(site.lat, site.lng, geo.lat, geo.lng);
+              inArea = dist <= (Number(site.radiusM) || 100);
+              if (!inArea) {
+                ask = ["打刻可能範囲外です",
+                       `事務所から約${Math.round(dist)}m 離れています。`,
+                       "位置がずれている・事務所以外で打刻が必要などの場合は、理由を書いて打刻してください。範囲外の印が付き、管理者が確認します。"];
+              }
             }
+          }
+          if (ask) {
+            const r = await askPunchReason(...ask);
+            if (r == null) return;   // やめた（何も記録しない）
+            reason = r;
           }
         }
         const id = doc(collection(db, "time_punches")).id;   // 端末で先に ID を決める（再送で二重にしない）
@@ -4075,9 +4107,9 @@
 <!-- タイムカード（T-1）：事務所打刻で範囲外のとき -->
 <div class="punch-modal" id="punchAreaModal" style="display:none">
   <div class="punch-modal-box">
-    <div class="punch-modal-title">打刻可能範囲外です</div>
+    <div class="punch-modal-title" id="punchAreaTitle">打刻可能範囲外です</div>
     <div class="punch-modal-text" id="punchAreaDist"></div>
-    <div class="punch-modal-text">位置がずれている・事務所以外で打刻が必要などの場合は、理由を書いて打刻してください。範囲外の印が付き、管理者が確認します。</div>
+    <div class="punch-modal-text" id="punchAreaNote"></div>
     <textarea id="punchAreaReason" maxlength="500" placeholder="理由（必須）例：建物の中で位置がずれた"></textarea>
     <div class="punch-modal-actions">
       <button id="punchAreaCancel" class="punch-modal-cancel">やめる</button>

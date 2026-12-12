@@ -221,7 +221,9 @@ service cloud.firestore {
     }
     // 本人がアプリで押した打刻。at はサーバー時刻だけ（端末時計の値は通らない）。
     //   offline:true は電波が戻ってから送った打刻（押した時刻は clientAt）。
-    //   範囲外（inArea:false）は理由が必須。直行（direct）は範囲を判定しないので inArea は null。
+    //   事務所打刻（office）は、範囲内（inArea:true）以外は理由が必須。
+    //     inArea:false＝範囲外／inArea:null＝位置が取れない・打刻場所が読めない（位置情報の許可を切って素通りさせない）。
+    //   直行（direct）は範囲を判定しないので inArea は null、理由は要らない。
     function selfPunchOk(d) {
       return d.keys().hasOnly(['email', 'uid', 'branch', 'workDate', 'type', 'at', 'clientAt', 'offline',
                                'geo', 'inArea', 'mode', 'source', 'reason'])
@@ -240,7 +242,7 @@ service cloud.firestore {
         && (d.inArea == null || d.inArea is bool)
         && (d.mode != 'direct' || d.inArea == null)
         && d.reason is string && d.reason.size() <= 500
-        && (d.inArea != false || d.reason.trim().size() > 0)
+        && (d.mode != 'office' || d.inArea == true || d.reason.trim().size() > 0)
         && d.branch == userBranch();
     }
     // 管理者が管理画面で足した打刻（打刻が無い日・障害の日）。理由・足した人・足した時刻が必須。
