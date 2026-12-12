@@ -1800,28 +1800,151 @@
     // 表示まで20〜30秒かかっていた。全拠点ぶんは調査集計を開いた時だけ期間を絞って取る（loadSumRange）。
     // orderBy を付けると branch＋createdAt の複合インデックスが要るため、並べ替えは受信後にここで行う。
     // branch 空/欠落のピンは取れないが、2026-10-29 の棚卸しで0件（pinBranch の名古屋扱いは残す）。
+    // ── ここから B-2b ピン差分 純ロジック（DOM・Firestore を触らない。scripts/verify-b2b-pins.mjs で検証）
+    // 並び：作成日時の新しい順 → 同時刻は doc ID の降順（Firestore の orderBy desc と同じコード順。localeCompare は使わない）
+    function pinCmp(a, b) {
+      const ca = String(a.createdAt || ""), cb = String(b.createdAt || "");
+      if (ca !== cb) return ca < cb ? 1 : -1;
+      return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
+    }
+    // 差し込む位置（二分探索）。ID は重複しないので pinCmp が 0 になるのは同じピンだけ。
+    function pinInsertIndex(arr, p) {
+      let lo = 0, hi = arr.length;
+      while (lo < hi) { const m = (lo + hi) >> 1; if (pinCmp(arr[m], p) < 0) lo = m + 1; else hi = m; }
+      return lo;
+    }
+    function pinIndexOf(arr, p) {
+      const i = pinInsertIndex(arr, p);
+      return i < arr.length && arr[i].id === p.id ? i : arr.indexOf(p);   // 念のための保険（並びが崩れていても消し漏れない）
+    }
+    // 重複の可能性を探す格子（マス → ピンID の集まり）。ピンの出入りのたびに、そのピンの分だけ出し入れする。
+    // マスの大きさは 10m より十分大きい（緯度0.0002°≈22m・経度0.0003°≈27m@北緯35°）ので、
+    // 10m 以内のピンは必ず隣り合う 3×3 マスに入る。
+    const DUP_CELL_LAT = 0.0002, DUP_CELL_LNG = 0.0003;
+    function dupCellKey(lat, lng) { return Math.floor(lat / DUP_CELL_LAT) + "," + Math.floor(lng / DUP_CELL_LNG); }
+    function dupGridAdd(grid, p) {
+      if (p.lat == null || p.lng == null) return;
+      const k = dupCellKey(p.lat, p.lng);
+      const cell = grid.get(k);
+      if (cell) cell.add(p.id); else grid.set(k, new Set([p.id]));
+    }
+    function dupGridRemove(grid, p) {
+      if (p.lat == null || p.lng == null) return;
+      const k = dupCellKey(p.lat, p.lng);
+      const cell = grid.get(k);
+      if (cell) { cell.delete(p.id); if (!cell.size) grid.delete(k); }
+    }
+    // p から radiusM 以内の別のピン。並びは一覧と同じ（作成日時の新しい順）＝表示する先頭2件が従来と同じ。
+    function dupNearby(grid, byId, p, radiusM) {
+      if (p.lat == null || p.lng == null) return [];
+      const cos = Math.cos(p.lat * Math.PI / 180);
+      const r = Math.floor(p.lat / DUP_CELL_LAT), c = Math.floor(p.lng / DUP_CELL_LNG);
+      const out = [];
+      for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) {
+        const cell = grid.get((r + i) + "," + (c + j));
+        if (cell) for (const id of cell) { const q = byId.get(id); if (q) out.push(q); }
+      }
+      out.sort(pinCmp);
+      return out.filter(q => q.id !== p.id
+        && Math.hypot((q.lat - p.lat) * 110540, (q.lng - p.lng) * 111320 * cos) <= radiusM);
+    }
+    // 絞り込みリスト（担当者・日付・エリア・周回）の材料になる項目。これが変わらない編集では作り直さない。
+    const PIN_FILTER_FIELDS = ["email", "createdAt", "areaCode", "areaName", "surveyRound"];
+    // 受信した変更（[{type:"added"|"modified"|"removed", id, data}]）を反映する。
+    //   arr：いまの並び済みの配列（書き換えない＝新しい配列を返す。allPins を握っている他の処理の中身が変わらないように）
+    //   byId / grid：その場で更新する
+    //   bulkAt：変更がこの件数を超えたら、1件ずつ差し込まずに全体を並べ直す（初回の受信など）
+    // 戻り値 { arr, changedIds, removedIds, filterDirty, full }
+    function pinApplyChanges(arr, byId, grid, changes, bulkAt) {
+      const full = changes.length > bulkAt;
+      const next = full ? null : arr.slice();
+      const changedIds = new Set(), removedIds = new Set();
+      let filterDirty = false;
+      for (const c of changes) {
+        const old = byId.get(c.id);
+        if (old) {
+          if (!full) next.splice(pinIndexOf(next, old), 1);
+          dupGridRemove(grid, old);
+          byId.delete(c.id);
+        }
+        if (c.type === "removed") {
+          if (old) { filterDirty = true; removedIds.add(c.id); }
+        } else {
+          const p = { id: c.id, ...c.data };
+          byId.set(c.id, p);
+          dupGridAdd(grid, p);
+          if (!full) next.splice(pinInsertIndex(next, p), 0, p);
+          if (!old || PIN_FILTER_FIELDS.some(f => old[f] !== p[f])) filterDirty = true;
+        }
+        changedIds.add(c.id);
+      }
+      return { arr: full ? [...byId.values()].sort(pinCmp) : next, changedIds, removedIds, filterDirty, full };
+    }
+    // ── ここまで B-2b ピン差分 純ロジック
+
+    // 受信の反映（データ）は届いたその場で行い、画面の描き直しだけを間引く。
+    // 連続して届いた時（現場で何人も同時に打っている等）は、前回の描画から約1秒あけてまとめて1回描く。
+    // 落ち着いていれば（前回の描画から1秒以上たっていれば）届いた時にすぐ描く。
+    // この端末からの変更（hasPendingWrites：事務員の編集・削除）は間引かずにすぐ描く。
+    const PIN_BULK_AT = 1000;          // これを超える件数が一度に届いたら全体を並べ直し、地図も全部描き直す
+    const PIN_RENDER_GAP_MS = 1000;
+    const pinById = new Map();         // id → ピン（allPins と同じ中身）
+    const pinDupGrid = new Map();      // 重複の可能性の格子（dupNearby）
+    let pinPend = null;                // まだ描いていない変更 { ids:Set, filter:bool, full:bool }
+    let pinRenderTimer = null;
+    let pinRenderAt = -Infinity;       // 前回の描画が終わった時刻（performance.now）
+    let pinsUnsub = null;
     function listenPins() {
+      // 差分で積み上げるので、購読をやり直す時（ログインし直し等）は前の購読を外して中身を空から作り直す
+      // （前の購読が残ると、2本ぶんの変更が同じ Map に混ざる）。
+      if (pinsUnsub) { pinsUnsub(); pinsUnsub = null; }
+      pinById.clear(); pinDupGrid.clear(); allPins = []; pinsRendered = false;
       const q = query(collection(db, "pins"), where("branch", "==", myBranch));
-      onSnapshot(q, snap => {
+      pinsUnsub = onSnapshot(q, snap => {
         // stats/ドロップダウン/地図/Excel はすべてこの allPins（自店）から作る。並びは従来の orderBy("createdAt","desc") と同じ。
-        // 比較は Firestore と同じコード順（localeCompare は使わない）。同時刻は doc ID の降順＝orderBy desc の既定と同じ。
-        allPins = snap.docs.map(d => ({ id: d.id, ...d.data() }))
-          .sort((a, b) => {
-            const ca = String(a.createdAt || ""), cb = String(b.createdAt || "");
-            if (ca !== cb) return ca < cb ? 1 : -1;
-            return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
-          });
+        // 届いた変更（docChanges）の分だけ d.data() を取り出して反映する（以前は受信のたびに全件を取り出し直して並べ替えていた）。
+        const first = !pinsRendered;
+        const changes = snap.docChanges().map(c => ({ type: c.type, id: c.doc.id, data: c.type === "removed" ? null : c.doc.data() }));
+        const r = pinApplyChanges(allPins, pinById, pinDupGrid, changes, first ? -1 : PIN_BULK_AT);
+        allPins = r.arr;
+        for (const id of r.changedIds) pinZoneCache.delete(id);   // 除外エリアの判定は、変わったピンだけ次に使う時に判定し直す
+        // 消えたピンは選択（チェック・地図で選択中）からも外す。チェックに消えたピンだけが残ると、
+        // 件数表示は「N件選択中」のまま出力対象が0件になる等、まとめ操作の対象がずれる。
+        for (const id of r.removedIds) {
+          checkedIds.delete(id);
+          if (selectedPinId === id) selectedPinId = null;
+        }
         pinsRendered = true;
-        updateStats();
-        updateStaffFilter();
-        updateDateFilter();
-        updateAreaFilter();
-        updateRoundFilter();
-        renderList();
-        renderAllMarkers();   // ピンデータ更新＝色/ラベルが変わり得るので全再描画
-        if (document.getElementById("sumModal").style.display === "flex") renderSurveySummary();   // 開いている間だけ追随
-        attOnOwnPins();   // 勤怠が開いていれば、届いた自店のピンで一覧を作り直す（初回の読み込み待ちの解消も兼ねる）
+        const pend = pinPend || (pinPend = { ids: new Set(), filter: false, full: false });
+        for (const id of r.changedIds) pend.ids.add(id);
+        pend.filter = pend.filter || r.filterDirty || first;
+        pend.full = pend.full || r.full;
+        schedulePinRender(snap.metadata.hasPendingWrites);
       });
+    }
+    function schedulePinRender(now) {
+      if (now) { if (pinRenderTimer) { clearTimeout(pinRenderTimer); pinRenderTimer = null; } renderPinsNow(); return; }
+      if (pinRenderTimer) return;   // 間引き中：予約済みの描画でまとめて描く
+      const wait = pinRenderAt + PIN_RENDER_GAP_MS - performance.now();
+      if (wait <= 0) renderPinsNow();
+      else pinRenderTimer = setTimeout(renderPinsNow, wait);
+    }
+    function renderPinsNow() {
+      pinRenderTimer = null;
+      const pend = pinPend; pinPend = null;
+      if (!pend) return;
+      updateStats();
+      if (pend.filter) { updateStaffFilter(); updateDateFilter(); updateAreaFilter(); updateRoundFilter(); }
+      renderList();
+      if (pend.full) renderAllMarkers();   // 初回・大量の受信は全部描き直す
+      else if (map && mapReady) {
+        // 変わったピンだけ外して、可視範囲の差分描画に任せる（600本の上限・選択中ピンの扱いも relayoutVisiblePins のまま）
+        for (const id of pend.ids) removePinMarker(id);
+        relayoutVisiblePins();
+      }
+      if (document.getElementById("sumModal").style.display === "flex") renderSurveySummary();   // 開いている間だけ追随
+      attOnOwnPins();   // 勤怠が開いていれば、届いた自店のピンで一覧を作り直す（初回の読み込み待ちの解消も兼ねる）
+      pinRenderAt = performance.now();
     }
 
     // ===== 調査集計（調査員×日）=====
@@ -2481,13 +2604,13 @@
     // 構成基準は activeDateFilter のみ（自分=担当者では絞らない）＝ updateDateFilter と非再帰で対称。
     // 無限ループ防止：update系は互いを呼ばない。set系ハンドラだけが両update系を呼ぶ。
     function updateStaffFilter() {
-      const base = allPins.filter(p => activeDateFilter === "all" || jstYmd(p.createdAt) === activeDateFilter);
+      const base = allPins.filter(p => activeDateFilter === "all" || pinYmd(p) === activeDateFilter);
       const emails = [...new Set(base.map(p => p.email).filter(Boolean))].sort();
       // 現在の担当者が新候補に無ければ「すべて」に戻す（無効な担当者を選んだままの0件破綻を防止）。
       if (activeStaffFilter !== "all" && !emails.includes(activeStaffFilter)) activeStaffFilter = "all";
       const sel = document.getElementById("staffFilter");
-      sel.innerHTML = `<option value="all">担当者：すべて</option>` +
-        emails.map(e => `<option value="${e}" ${e===activeStaffFilter?"selected":""}>${staffName(e)}</option>`).join("");
+      setSelectHTML(sel, `<option value="all">担当者：すべて</option>` +
+        emails.map(e => `<option value="${e}" ${e===activeStaffFilter?"selected":""}>${staffName(e)}</option>`).join(""));
     }
 
     window.setStaffFilter = (val) => {
@@ -2517,6 +2640,20 @@
       const d = jstDate(v);
       return d ? d.toISOString().slice(0, 10) : "";
     }
+    // ピンの JST 日付を覚えておく（絞り込みのたびに3万件ぶん日付を計算し直さない）。
+    // ピンの中身が変わると受信で別のオブジェクトになるので、古い値が残ることはない。
+    const pinYmdCache = new WeakMap();
+    function pinYmd(p) {
+      let v = pinYmdCache.get(p);
+      if (v === undefined) { v = jstYmd(p.createdAt); pinYmdCache.set(p, v); }
+      return v;
+    }
+    // 絞り込みリストの選択肢を入れ替える。中身が前回と同じなら DOM を作り直さない。
+    function setSelectHTML(sel, html) {
+      if (sel._html === html) return;
+      sel.innerHTML = html;
+      sel._html = html;
+    }
 
     // リストカード表示用「YYYY-MM-DD HH:MM」。24時間表記・ゼロ埋め2桁（例 09:05）。
     // toISOString はUTCの桁をそのまま出す＝上で+9h済みのためJSTの値になり、ゼロ埋めも保証される。
@@ -2530,12 +2667,12 @@
     function updateDateFilter() {
       // 現在の担当者フィルタで絞ったピン集合から、JST日付のユニーク一覧を作る（status/dateは除外＝循環回避）。
       const base = allPins.filter(p => activeStaffFilter === "all" || p.email === activeStaffFilter);
-      const dates = [...new Set(base.map(p => jstYmd(p.createdAt)).filter(Boolean))].sort().reverse();
+      const dates = [...new Set(base.map(p => pinYmd(p)).filter(Boolean))].sort().reverse();
       // 現在選択中の日付が新候補に無ければ「すべて」に戻す（無い日付を選んだままの0件破綻を防止）。
       if (activeDateFilter !== "all" && !dates.includes(activeDateFilter)) activeDateFilter = "all";
       const sel = document.getElementById("dateFilter");
-      sel.innerHTML = `<option value="all">日付：すべて</option>` +
-        dates.map(d => `<option value="${d}" ${d===activeDateFilter?"selected":""}>${d}</option>`).join("");
+      setSelectHTML(sel, `<option value="all">日付：すべて</option>` +
+        dates.map(d => `<option value="${d}" ${d===activeDateFilter?"selected":""}>${d}</option>`).join(""));
     }
 
     window.setDateFilter = (val) => {
@@ -2621,7 +2758,7 @@
       let html = `<option value="all">エリア：すべて</option>` +
         codes.map(c => `<option value="${c}" ${c===activeAreaFilter?"selected":""}>${nameByCode[c]}</option>`).join("");
       if (noneCount) html += `<option value="${AREA_NONE}" ${AREA_NONE===activeAreaFilter?"selected":""}>エリア未判定（${noneCount}件）</option>`;
-      sel.innerHTML = html;
+      setSelectHTML(sel, html);
     }
     function updateRoundFilter(){
       // 周回番号の範囲＝マスタ currentRound と ピン surveyRound の最小〜最大（マスタ未作成でもピンから拾う）。
@@ -2635,7 +2772,7 @@
       if (!sel) return;
       let opts = `<option value="all">周回：すべて</option>`;
       for (let r=minR; r<=maxR; r++) opts += `<option value="${r}" ${String(r)===activeRoundFilter?"selected":""}>第${r}周</option>`;
-      sel.innerHTML = opts;
+      setSelectHTML(sel, opts);
     }
     window.setAreaFilter  = (val) => { activeAreaFilter = val; renderList(); relayoutVisiblePins(); };
     window.setRoundFilter = (val) => { activeRoundFilter = val; renderList(); relayoutVisiblePins(); };
@@ -3428,7 +3565,7 @@
         const reviewOk = !reviewOnly || isReviewFlagged(p);   // 要調査のみON時は赤ラベルだけ
         const kozuOk   = !kozuOnly || p.kozuNeeded === true;  // 公図が必要のみON時は✓付きだけ
         const staffOk  = activeStaffFilter  === "all" || p.email === activeStaffFilter;
-        const dateOk   = activeDateFilter   === "all" || jstYmd(p.createdAt) === activeDateFilter;
+        const dateOk   = activeDateFilter   === "all" || pinYmd(p) === activeDateFilter;
         const searchOk = matchesSearch(p, q);   // 既存フィルタの最後に重ねがけ（AND）
         const statusOk = statusAllowed(p);       // カウンター(グループ)＋DD(個別)をANDで併用
         const oc = p.otherCompany === true;
@@ -4299,35 +4436,9 @@
     // 理由：居住中／重複／位置不正／その他。だれが・いつも残す。印は管理者だけが付け外しできる（firestore.rules で本人は変えられない）。
     const REWARD_REASONS = ["居住中", "重複", "位置不正", "その他"];
     const DUP_RADIUS_M = 10;   // この距離以内に別のピンがあれば「重複の可能性」を出す（印を付けるかは人が決める）
-    // 近くのピンを探すための格子（マス → allPins の添字の並び）。allPins が入れ替わった時（受信のたび）だけ作り直す。
-    // 以前は一覧のカード1枚ごとに全ピンと距離を測っていた（京都 100枚×3.1万件で約2.5秒）。
-    // マスの大きさは 10m より十分大きい（緯度0.0002°≈22m・経度0.0003°≈27m@北緯35°）ので、
-    // 10m 以内のピンは必ず隣り合う 3×3 マスに入る。判定の式・並び（allPins の順）は従来と同じ。
-    const DUP_CELL_LAT = 0.0002, DUP_CELL_LNG = 0.0003;
-    let dupGrid = null, dupGridSrc = null;
-    function dupCellKey(lat, lng) { return Math.floor(lat / DUP_CELL_LAT) + "," + Math.floor(lng / DUP_CELL_LNG); }
-    function nearbyPins(p) {
-      if (p.lat == null || p.lng == null) return [];
-      if (dupGridSrc !== allPins) {
-        dupGrid = new Map(); dupGridSrc = allPins;
-        allPins.forEach((q, i) => {
-          if (q.lat == null || q.lng == null) return;
-          const k = dupCellKey(q.lat, q.lng);
-          const cell = dupGrid.get(k);
-          if (cell) cell.push(i); else dupGrid.set(k, [i]);
-        });
-      }
-      const cos = Math.cos(p.lat * Math.PI / 180);
-      const r = Math.floor(p.lat / DUP_CELL_LAT), c = Math.floor(p.lng / DUP_CELL_LNG);
-      const idx = [];
-      for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) {
-        const cell = dupGrid.get((r + i) + "," + (c + j));
-        if (cell) idx.push(...cell);
-      }
-      idx.sort((a, b) => a - b);   // allPins の順（作成日時の新しい順）に戻す＝表示する先頭2件が従来と同じになる
-      return idx.map(i => allPins[i]).filter(q => q.id !== p.id
-        && Math.hypot((q.lat - p.lat) * 110540, (q.lng - p.lng) * 111320 * cos) <= DUP_RADIUS_M);
-    }
+    // 近くのピンは、受信のたびに出し入れしている格子（pinDupGrid・B-2b 純ロジック）から探す。
+    // 以前は一覧のカード1枚ごとに全ピンと距離を測っていた（京都 100枚×3.1万件で約2.5秒）。判定の式・並び（allPins の順）は従来と同じ。
+    function nearbyPins(p) { return dupNearby(pinDupGrid, pinById, p, DUP_RADIUS_M); }
     function rewardRowHTML(p) {
       const near = nearbyPins(p);
       const dup = near.length
