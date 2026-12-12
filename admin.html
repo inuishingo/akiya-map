@@ -1820,6 +1820,7 @@
         renderList();
         renderAllMarkers();   // ピンデータ更新＝色/ラベルが変わり得るので全再描画
         if (document.getElementById("sumModal").style.display === "flex") renderSurveySummary();   // 開いている間だけ追随
+        attOnOwnPins();   // 勤怠が開いていれば、届いた自店のピンで一覧を作り直す（初回の読み込み待ちの解消も兼ねる）
       });
     }
 
@@ -4816,6 +4817,51 @@
     };
     window.closeAttendance = () => { document.getElementById("attModal").style.display = "none"; };
 
+    // 打刻・修正・人（ピン以外）と、届いたピン。ピンが届くたびに attBuild で行を作り直す。
+    //   pins が null の間は「ピンを読み込み中…」（ピン数と「打刻なし（ピンあり）」は出ない）。
+    let attRaw = null;
+    function attBuild() {
+      const R = attRaw;
+      if (!R || !R.people) return;
+      // その日のピン件数（ピンの日付は jstYmd(createdAt)。対象の人だけ数える）
+      const pinCount = new Map();
+      for (const p of R.pins || []) {
+        if (pinBranch(p) !== R.branch || !R.people.has(p.email)) continue;
+        const ymd = jstYmd(p.createdAt);
+        if (!ymd || ymd.slice(0, 7) !== R.month) continue;
+        const k = p.email + "|" + ymd;
+        pinCount.set(k, (pinCount.get(k) || 0) + 1);
+      }
+      const now = Date.now();
+      const list = [...R.people.values()].map(p => {
+        const dates = new Set(p.days.keys());
+        for (const k of pinCount.keys()) if (k.startsWith(p.email + "|")) dates.add(k.slice(p.email.length + 1));
+        const rows = [...dates].sort().map(wd =>
+          attDayRow(p.days.get(wd) || { email: p.email, workDate: wd, events: [], reasons: [], noBreak: false, fixed: false, selfUndo: false },
+                    pinCount.get(p.email + "|" + wd) || 0, now));
+        return { ...p, rows };
+      }).sort((a, b) => a.name.localeCompare(b.name, "ja"));
+      attData = { branch: R.branch, month: R.month, people: list, pinsReady: R.pins != null, pinsFailed: R.pinsFailed };
+      renderAttendance();
+      if (attFix && document.getElementById("attFixModal").style.display === "flex") renderAttFix();
+    }
+    // ピンが届いた（他店：その月のピンの読み込み／自店：画面のピンの購読）。開いている一覧を作り直す。
+    //   打刻より先にピンが届いたとき（他店）は attRaw に置いておき、打刻が揃ったところで使う。
+    function attPinsArrived(gen, pins, failed) {
+      if (gen !== attGen) return;   // 月・拠点を変えたあとに届いた古い読み込み
+      if (!attRaw || attRaw.gen !== gen) { attRaw = { gen, pins, pinsFailed: !!failed }; return; }
+      attRaw.pins = pins;
+      attRaw.pinsFailed = !!failed;
+      attBuild();
+    }
+    // 自店のピンの購読（listenPins）から呼ぶ。勤怠が開いていて自店を表示しているときだけ作り直す。
+    function attOnOwnPins() {
+      if (document.getElementById("attModal").style.display !== "flex") return;
+      if (!attRaw || !attRaw.people || attRaw.branch !== myBranch) return;
+      attRaw.pins = allPins;
+      attBuild();
+    }
+
     async function loadAttendance() {
       const gen = ++attGen;
       const month = document.getElementById("attMonth").value || attThisMonth();
@@ -4824,21 +4870,26 @@
       document.getElementById("attMeta").textContent = "読み込み中…";
       document.getElementById("attBody").innerHTML = `<tr><td colspan="13" class="sum-dim">読み込み中…</td></tr>`;
       document.getElementById("attCsvBtn").disabled = true;
+      document.getElementById("attPinsNote").style.display = "none";
       attData = null;
+      attRaw = null;
       try {
         const from = month + "-01", to = month + "-31";
         const inMonth = c => query(collection(db, c), where("branch", "==", branch), where("workDate", ">=", from), where("workDate", "<=", to));
         const monthStart = jstDayStartIso(from);
         const next = new Date(Date.parse(from + "T00:00:00+09:00") + 32 * ATT_DAY_MS);
         const nextStart = jstDayStartIso(attYmd(next.getTime()).slice(0, 7) + "-01");
-        const [pSnap, fSnap, dnSnap, pinList] = await Promise.all([
+        // ピンは待たずに先に一覧を出す（自店は画面のピンの購読、他店はその月のピンを別に読む）。
+        //   届いたら attPinsArrived() で作り直す。届くまでは「ピンを読み込み中…」を出す。
+        if (branch !== myBranch) {
+          getDocs(query(collection(db, "pins"), where("createdAt", ">=", monthStart), where("createdAt", "<", nextStart)))
+            .then(s => attPinsArrived(gen, s.docs.map(d => ({ id: d.id, ...d.data() }))))
+            .catch(e => { console.warn("勤怠：他店のピンの読み込み", e); attPinsArrived(gen, null, true); });
+        }
+        const [pSnap, fSnap, dnSnap] = await Promise.all([
           getDocs(inMonth("time_punches")),
           getDocs(inMonth("time_punch_fixes")),
           getDocs(collection(db, "displayNames")),
-          branch === myBranch
-            ? Promise.resolve(allPins)
-            : getDocs(query(collection(db, "pins"), where("createdAt", ">=", monthStart), where("createdAt", "<", nextStart)))
-                .then(s => s.docs.map(d => ({ id: d.id, ...d.data() }))),
         ]);
         if (gen !== attGen) return;   // 読み込み中に月・拠点を変えた
 
@@ -4883,26 +4934,11 @@
           if ((d.punchType === "office" || d.punchType === "direct") && attDnBranch(email, d) === branch) person(email);
         }
         for (const d of days.values()) person(d.email).days.set(d.workDate, d);
-        // その日のピン件数（ピンの日付は jstYmd(createdAt)。対象の人だけ数える）
-        const pinCount = new Map();
-        for (const p of pinList) {
-          if (pinBranch(p) !== branch || !people.has(p.email)) continue;
-          const ymd = jstYmd(p.createdAt);
-          if (!ymd || ymd.slice(0, 7) !== month) continue;
-          const k = p.email + "|" + ymd;
-          pinCount.set(k, (pinCount.get(k) || 0) + 1);
-        }
-        const now = Date.now();
-        const list = [...people.values()].map(p => {
-          const dates = new Set(p.days.keys());
-          for (const k of pinCount.keys()) if (k.startsWith(p.email + "|")) dates.add(k.slice(p.email.length + 1));
-          const rows = [...dates].sort().map(wd =>
-            attDayRow(p.days.get(wd) || { email: p.email, workDate: wd, events: [], reasons: [], noBreak: false, fixed: false, selfUndo: false },
-                      pinCount.get(p.email + "|" + wd) || 0, now));
-          return { ...p, rows };
-        }).sort((a, b) => a.name.localeCompare(b.name, "ja"));
-        attData = { branch, month, people: list };
-        renderAttendance();
+        // 自店のピンは画面の購読（allPins）。初回の読み込みが済んでいなければ届くまで待つ（listenPins から attPinsArrived）
+        const pins = branch === myBranch ? (pinsRendered ? allPins : null) : (attRaw && attRaw.gen === gen ? attRaw.pins : null);
+        const failed = branch !== myBranch && attRaw && attRaw.gen === gen && attRaw.pinsFailed;
+        attRaw = { gen, branch, month, people, pins, pinsFailed: !!failed };
+        attBuild();
       } catch (e) {
         if (gen !== attGen) return;
         console.error("勤怠の読み込み", e);
@@ -4959,6 +4995,10 @@
         + (canFix ? "" : "｜他店は見るだけ（修正はその店の管理者）");
       document.getElementById("attBody").innerHTML = html || `<tr><td colspan="13" class="sum-dim">${onlyIssues ? "要確認の日はありません" : "対象の人がいません"}</td></tr>`;
       document.getElementById("attCsvBtn").disabled = !pc;
+      const note = document.getElementById("attPinsNote");
+      note.textContent = attData.pinsFailed ? "ピンを読み込めませんでした（ピン数と「打刻なし（ピンあり）」の赤は出ていません。開き直してください）"
+        : !attData.pinsReady ? "ピンを読み込み中…（ピン数と赤の判定は読み込み後に出ます）" : "";
+      note.style.display = note.textContent ? "" : "none";
     }
     window.renderAttendance = renderAttendance;
 
@@ -6240,6 +6280,7 @@
     #attFixAddBtn, #attFixNoBreakBtn { margin-left:0; }
     .att-fix-box button:disabled { color:#94a3b8; cursor:default; }
     #attFixReason { width:100%; min-height:56px; box-sizing:border-box; font-size:13px; padding:6px; border:1px solid #cbd5e1; border-radius:6px; font-family:inherit; }
+    .att-pins-note { background:#fef3c7; color:#92400e; font-weight:700; }
     .att-offline { font-size:10px; padding:0 4px; border:1px solid #94a3b8; border-radius:4px; color:#475569; background:#fff; }
     .acct-meta { font-size:12px; color:#475569; }
     .acct-note { font-size:11px; color:#64748b; }
@@ -6717,6 +6758,7 @@
       <button class="sum-xlsx" id="attCsvBtn" onclick="exportAttendanceCsv()" disabled>CSV出力</button>
     </div>
     <div class="acct-note">時刻は打刻どおり（電波が無いときの打刻は押した時刻）。取消・追加・休憩なしの修正は反映した後の値です。実働＝退勤−出勤−休憩の打刻どおりの差で、休憩の自動控除はしません（給与計算は HM Cloud）。赤＝退勤なし・戻りなし・打刻の順番・打刻なし（ピンあり）、黄＝再出勤・範囲外・位置なし。「圏外」は電波が無いときの打刻で、時刻はスマホの時計の時刻です（CSV は「範囲外/位置なし」の列に入ります）。翌日にかかった時刻は「翌1:10」（CSV は 25:10）。区分「アルリット」はアルリットの記録から取り込んだ打刻（2026年12月の並走分）で、位置の印は付けません。CSV は打刻か修正のある日だけを1行1日で出します。</div>
+    <div class="acct-note att-pins-note" id="attPinsNote" style="display:none"></div>
     <div class="acct-table-wrap">
       <table class="acct-table att-table">
         <thead><tr><th>日付</th><th>出勤</th><th>休憩開始</th><th>休憩終了</th><th>退勤</th><th>実働</th><th>区分</th><th>範囲外/位置なし</th><th>ピン</th><th>理由</th><th>修正</th><th>要確認</th><th></th></tr></thead>
