@@ -484,6 +484,8 @@
         if (acBtn && isAdminUser) acBtn.style.display = "";
         const smBtn = document.getElementById("sumBtn");
         if (smBtn && isAdminUser) smBtn.style.display = "";
+        const atBtn = document.getElementById("attBtn");
+        if (atBtn && isAdminUser) atBtn.style.display = "";
         const zoneBtn = document.getElementById("zoneBtn");
         if (zoneBtn && isAdminUser) zoneBtn.style.display = "";
         initStatusFilter();       // ステータスDDの選択肢を構築（1回）
@@ -4658,6 +4660,310 @@
       } catch(e) { showToast("取消に失敗しました", "error"); }
     };
 
+    // ===== 勤怠（T-2b）— 管理者専用・読むだけ =====
+    // time_punches / time_punch_fixes を月×人で並べて確かめ、CSV に出す。ここでは何も書かない（修正は T-2c）。
+    // 給与・休憩の自動控除・残業は計算しない（HM Cloud の仕事）。実働分は「退勤−出勤−休憩」の打刻どおりの差だけ。
+    // 見られるのは自店だけ。オーナー（乾）だけ拠点を切り替えられる（rules は全店扱いの管理者なら他店も読める）。
+
+    // ── ここから T-2 勤怠 純ロジック（scripts/verify-t2-attendance.mjs がこの範囲を抜き出して検証する。外の変数を使わない）
+    const ATT_DAY_MS = 86400000, ATT_JST_MS = 9 * 3600000, ATT_ROLLOVER_HOUR = 5;
+    const ATT_TYPES = ["in", "break_start", "break_end", "out"];
+    // 打刻の時刻（ミリ秒）。電波が無いときの打刻（offline）は at がサーバー到着時刻なので、押した時刻 clientAt を使う。
+    function attPunchMs(offline, atMs, clientAtMs) {
+      return (offline && clientAtMs != null) ? clientAtMs : atMs;
+    }
+    function attYmd(ms) { return new Date(ms + ATT_JST_MS).toISOString().slice(0, 10); }
+    // 勤務日の 0:00（JST）のミリ秒
+    function attDayStart(workDate) { return Date.parse(workDate + "T00:00:00+09:00"); }
+    // 時刻の表示。勤務日の翌日にかかった時刻は、画面は「翌1:10」、CSV は「25:10」（Excel の [h]:mm で足し引きできる形）。
+    function attHM(ms, workDate, csv) {
+      const min = Math.floor((ms - attDayStart(workDate)) / 60000);
+      const h = Math.floor(min / 60), m = String(min % 60).padStart(2, "0");
+      if (csv || h < 24) return `${h}:${m}`;
+      return `翌${h - 24}:${m}`;
+    }
+    // 修正を重ねて、勤務（email|勤務日）ごとの打刻にする。
+    //   punches: [{id, email, workDate, type, ms, mode, inArea, hasGeo, offline, reason, source}]
+    //   fixes:   [{id, email, workDate, action, target, type, ms, reason, by}]
+    //   void は target の打刻（または add の修正）を外す。add は打刻を足す。noBreak はその日の休憩を0分にする。
+    //   本人の取り消し（by が本人）は「本人取消」、それ以外の修正と管理者が足した打刻（source:admin）は「修正あり」。
+    function attBuildDays(punches, fixes) {
+      const voided = new Set(fixes.filter(f => f.action === "void" && f.target).map(f => f.target));
+      const days = new Map();
+      const day = (email, workDate) => {
+        const k = email + "|" + workDate;
+        let d = days.get(k);
+        if (!d) days.set(k, d = { email, workDate, events: [], reasons: [], noBreak: false, fixed: false, selfUndo: false });
+        return d;
+      };
+      for (const p of punches) {
+        const d = day(p.email, p.workDate);
+        if (p.source === "admin") d.fixed = true;
+        if (voided.has(p.id)) continue;
+        d.events.push({ type: p.type, ms: p.ms, mode: p.mode, inArea: p.inArea, hasGeo: p.hasGeo, offline: !!p.offline, source: p.source });
+        if (p.reason && p.reason.trim()) d.reasons.push(p.reason.trim());
+      }
+      for (const f of fixes) {
+        const d = day(f.email, f.workDate);
+        const self = f.action === "void" && f.by === f.email;
+        if (self) d.selfUndo = true; else d.fixed = true;
+        if (!self && f.reason && f.reason.trim()) d.reasons.push("［修正］" + f.reason.trim());
+        if (f.action === "add" && !voided.has(f.id) && ATT_TYPES.includes(f.type) && f.ms != null) {
+          d.events.push({ type: f.type, ms: f.ms, mode: null, inArea: null, hasGeo: null, source: "fix" });
+        }
+        if (f.action === "noBreak") d.noBreak = true;
+      }
+      for (const d of days.values()) d.events.sort((a, b) => a.ms - b.ms);
+      return days;
+    }
+    // 1日ぶんの行。pinCount はその日のピン件数、nowMs は今（勤務中かどうかの判定に使う）。
+    function attDayRow(d, pinCount, nowMs) {
+      const ev = d.events;
+      const pairs = [], breaks = [];
+      let openIn = null, openBreak = null, orphan = false;
+      for (const e of ev) {
+        if (e.type === "in") { if (openIn == null) openIn = e.ms; else orphan = true; }
+        else if (e.type === "out") { if (openIn != null) { pairs.push([openIn, e.ms]); openIn = null; } else orphan = true; }
+        else if (e.type === "break_start") { if (openBreak == null) openBreak = e.ms; else orphan = true; }
+        else if (e.type === "break_end") { if (openBreak != null) { breaks.push([openBreak, e.ms]); openBreak = null; } else orphan = true; }
+      }
+      const pick = t => ev.filter(e => e.type === t).map(e => e.ms);
+      const ins = pick("in"), bss = pick("break_start"), bes = pick("break_end"), outs = pick("out");
+      // 勤務日の翌日 5:00（JST）までは、その勤務の途中（退勤なし・戻りなしでも要確認にしない）
+      const ongoing = nowMs < attDayStart(d.workDate) + ATT_DAY_MS + ATT_ROLLOVER_HOUR * 3600000;
+      const minutes = ([a, b]) => Math.floor((b - a) / 60000);
+      const breakMin = d.noBreak ? 0 : breaks.reduce((s, x) => s + minutes(x), 0);
+      const complete = pairs.length > 0 && openIn == null && openBreak == null && !orphan;
+      const workMin = complete ? pairs.reduce((s, x) => s + minutes(x), 0) - breakMin : null;
+      const office = ev.some(e => e.mode === "office"), direct = ev.some(e => e.mode === "direct");
+      const outArea = ev.some(e => e.mode === "office" && e.inArea === false);
+      const noGeo = ev.some(e => e.hasGeo === false);
+      // 圏外＝電波が無いときの打刻（offline）。時刻はスマホの時計なので印を出す（要確認にはしない）
+      const offline = ev.some(e => e.offline);
+      const issues = [];
+      if (!ev.length && pinCount > 0) issues.push("打刻なし（ピンあり）");
+      if (openIn != null && !ongoing) issues.push("退勤なし");
+      if (openBreak != null && !ongoing) issues.push("戻りなし");
+      if (orphan) issues.push("打刻の順番");
+      if (ins.length >= 2) issues.push("再出勤");
+      if (outArea) issues.push("範囲外");
+      if (noGeo) issues.push("位置なし");
+      return {
+        email: d.email, workDate: d.workDate, ins, bss, bes, outs,
+        workMin, breakMin, noBreak: d.noBreak, ongoing: ongoing && (openIn != null || openBreak != null),
+        kind: office && direct ? "事務所・直行" : office ? "事務所" : direct ? "直行" : "",
+        area: [outArea ? "範囲外" : "", noGeo ? "位置なし" : "", offline ? "圏外" : ""].filter(Boolean).join("・"),
+        reason: [...new Set(d.reasons)].join(" ／ "),   // 同じ理由（管理者が出勤・退勤を同じ理由で足した等）は1回だけ
+        fix: d.fixed ? "修正あり" : d.selfUndo ? "本人取消" : "",
+        pins: pinCount, hasPunch: ev.length > 0, issues,
+      };
+    }
+    // CSV の1行（1行1日）。列は 拠点, 氏名, email, 日付, 出勤, 休憩開始, 休憩終了, 退勤, 実働分, 区分, 範囲外/位置なし, 理由, 修正あり
+    const ATT_CSV_HEAD = ["拠点", "氏名", "email", "日付", "出勤", "休憩開始", "休憩終了", "退勤", "実働分", "区分", "範囲外/位置なし", "理由", "修正あり"];
+    function attCsvCells(branch, name, r) {
+      const t = list => list.map(ms => attHM(ms, r.workDate, true)).join(" / ");
+      return [branch, name, r.email, r.workDate, t(r.ins), r.noBreak ? "休憩なし" : t(r.bss), r.noBreak ? "休憩なし" : t(r.bes), t(r.outs),
+              r.workMin == null ? "" : String(r.workMin), r.kind, r.area, r.reason, r.fix];
+    }
+    // CSV の1セル。Excel で式として動かないよう、= + - @ で始まる文字は ' を前に付ける（時刻・数字は付けない）。
+    function attCsvCell(v) {
+      let s = String(v == null ? "" : v);
+      if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+      return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    }
+    function attCsvText(rows) {
+      return "﻿" + [ATT_CSV_HEAD, ...rows].map(r => r.map(attCsvCell).join(",")).join("\r\n") + "\r\n";
+    }
+    // ── ここまで T-2 勤怠 純ロジック
+
+    let attData = null;     // 直近に読んだ月 { branch, month, people: [{email, name, punchType, rows[]}] }
+    let attGen = 0;
+    function attIsOwner() { return !!auth.currentUser && auth.currentUser.uid === ACCT_OWNER_UID; }
+    function attThisMonth() { return attYmd(Date.now()).slice(0, 7); }
+    // displayNames の拠点（rules の dnBranch・Functions の branchFromDisplayName と同じ判定）
+    function attDnBranch(email, d) {
+      const b = d && typeof d.branch === "string" ? d.branch.trim() : "";
+      return b || (String(email).toLowerCase().includes("kyoto") ? "京都" : "名古屋");
+    }
+    function attTsMs(v) { return v && typeof v.toMillis === "function" ? v.toMillis() : null; }
+
+    window.openAttendance = () => {
+      if (!isAdminUser) return;
+      const m = document.getElementById("attMonth");
+      if (!m.value) m.value = attThisMonth();
+      const sel = document.getElementById("attBranch");
+      if (!sel.dataset.init) {
+        sel.dataset.init = "1";
+        sel.innerHTML = `<option value="${escAttr(myBranch)}">${escAttr(myBranch)}</option>`;
+        sel.value = myBranch;
+      }
+      sel.disabled = !attIsOwner();   // オーナー以外は自店だけ（選択肢も自店だけ）
+      document.getElementById("attModal").style.display = "flex";
+      loadAttendance();
+    };
+    window.closeAttendance = () => { document.getElementById("attModal").style.display = "none"; };
+
+    async function loadAttendance() {
+      const gen = ++attGen;
+      const month = document.getElementById("attMonth").value || attThisMonth();
+      const sel = document.getElementById("attBranch");
+      const branch = attIsOwner() ? (sel.value || myBranch) : myBranch;
+      document.getElementById("attMeta").textContent = "読み込み中…";
+      document.getElementById("attBody").innerHTML = `<tr><td colspan="12" class="sum-dim">読み込み中…</td></tr>`;
+      document.getElementById("attCsvBtn").disabled = true;
+      attData = null;
+      try {
+        const from = month + "-01", to = month + "-31";
+        const inMonth = c => query(collection(db, c), where("branch", "==", branch), where("workDate", ">=", from), where("workDate", "<=", to));
+        const monthStart = jstDayStartIso(from);
+        const next = new Date(Date.parse(from + "T00:00:00+09:00") + 32 * ATT_DAY_MS);
+        const nextStart = jstDayStartIso(attYmd(next.getTime()).slice(0, 7) + "-01");
+        const [pSnap, fSnap, dnSnap, pinList] = await Promise.all([
+          getDocs(inMonth("time_punches")),
+          getDocs(inMonth("time_punch_fixes")),
+          getDocs(collection(db, "displayNames")),
+          branch === myBranch
+            ? Promise.resolve(allPins)
+            : getDocs(query(collection(db, "pins"), where("createdAt", ">=", monthStart), where("createdAt", "<", nextStart)))
+                .then(s => s.docs.map(d => ({ id: d.id, ...d.data() }))),
+        ]);
+        if (gen !== attGen) return;   // 読み込み中に月・拠点を変えた
+
+        // 拠点の選択肢（オーナーだけ）：displayNames に出てくる拠点＋自店
+        const dn = new Map();
+        dnSnap.forEach(d => dn.set(d.id, d.data()));
+        if (attIsOwner()) {
+          const branches = [...new Set([...dn].map(([e, d]) => attDnBranch(e, d)).concat(myBranch))].sort();
+          sel.innerHTML = branches.map(b => `<option value="${escAttr(b)}">${escAttr(b)}</option>`).join("");
+          sel.value = branch;
+        }
+
+        const punches = pSnap.docs.map(d => {
+          const x = d.data();
+          return { id: d.id, email: x.email, workDate: x.workDate, type: x.type,
+                   ms: attPunchMs(x.offline, attTsMs(x.at), attTsMs(x.clientAt)),
+                   mode: x.mode, inArea: x.inArea, offline: x.offline === true,
+                   hasGeo: x.source === "admin" ? null : x.geo != null,   // 管理者が足した打刻は位置を持たない（位置なしにしない）
+                   reason: x.reason || "", source: x.source };
+        }).filter(p => p.ms != null);
+        const fixes = fSnap.docs.map(d => {
+          const x = d.data();
+          return { id: d.id, email: x.email, workDate: x.workDate, action: x.action, target: x.target,
+                   type: x.type, ms: attTsMs(x.at), reason: x.reason || "", by: x.by };
+        });
+        const days = attBuildDays(punches, fixes);
+
+        // 対象の人：打刻区分が事務所／直行の人（この拠点）＋この月に打刻・修正がある人
+        const people = new Map();
+        const person = email => {
+          let p = people.get(email);
+          if (!p) {
+            const d = dn.get(email);
+            const t = d && d.punchType;
+            people.set(email, p = { email, name: (d && d.name) || email,
+                                     punchType: t === "office" ? "事務所打刻" : t === "direct" ? "直行打刻" : "打刻なし", days: new Map() });
+          }
+          return p;
+        };
+        for (const [email, d] of dn) {
+          if ((d.punchType === "office" || d.punchType === "direct") && attDnBranch(email, d) === branch) person(email);
+        }
+        for (const d of days.values()) person(d.email).days.set(d.workDate, d);
+        // その日のピン件数（ピンの日付は jstYmd(createdAt)。対象の人だけ数える）
+        const pinCount = new Map();
+        for (const p of pinList) {
+          if (pinBranch(p) !== branch || !people.has(p.email)) continue;
+          const ymd = jstYmd(p.createdAt);
+          if (!ymd || ymd.slice(0, 7) !== month) continue;
+          const k = p.email + "|" + ymd;
+          pinCount.set(k, (pinCount.get(k) || 0) + 1);
+        }
+        const now = Date.now();
+        const list = [...people.values()].map(p => {
+          const dates = new Set(p.days.keys());
+          for (const k of pinCount.keys()) if (k.startsWith(p.email + "|")) dates.add(k.slice(p.email.length + 1));
+          const rows = [...dates].sort().map(wd =>
+            attDayRow(p.days.get(wd) || { email: p.email, workDate: wd, events: [], reasons: [], noBreak: false, fixed: false, selfUndo: false },
+                      pinCount.get(p.email + "|" + wd) || 0, now));
+          return { ...p, rows };
+        }).sort((a, b) => a.name.localeCompare(b.name, "ja"));
+        attData = { branch, month, people: list };
+        renderAttendance();
+      } catch (e) {
+        if (gen !== attGen) return;
+        console.error("勤怠の読み込み", e);
+        document.getElementById("attMeta").textContent = "読み込みに失敗しました（" + e.message + "）";
+        document.getElementById("attBody").innerHTML = `<tr><td colspan="12" class="sum-dim">読み込みに失敗しました</td></tr>`;
+      }
+    }
+    window.loadAttendance = loadAttendance;
+
+    // 「範囲外/位置なし」の列。圏外だけは小さく出す（時刻がスマホの時計である印）
+    function attAreaHtml(area) {
+      return area.split("・").filter(Boolean)
+        .map(x => x === "圏外" ? `<span class="att-offline" title="電波が無いときの打刻。時刻はスマホの時計の時刻">圏外</span>` : x).join("・");
+    }
+    function renderAttendance() {
+      if (!attData) return;
+      const onlyIssues = document.getElementById("attOnlyIssues").checked;
+      const t = (list, wd) => list.map(ms => attHM(ms, wd, false)).join(" / ");
+      const dur = m => m == null ? "" : `${Math.floor(m / 60)}:${String(m % 60).padStart(2, "0")}`;
+      let issueDays = 0, html = "";
+      for (const p of attData.people) {
+        const rows = onlyIssues ? p.rows.filter(r => r.issues.length) : p.rows;
+        issueDays += p.rows.filter(r => r.issues.length).length;
+        if (onlyIssues && !rows.length) continue;
+        const workDays = p.rows.filter(r => r.ins.length).length;
+        const total = p.rows.reduce((s, r) => s + (r.workMin || 0), 0);
+        html += `<tr class="att-person"><td colspan="12">${escAttr(p.name)}<span class="att-sub">${escAttr(p.email)}・${p.punchType}・出勤 ${workDays}日・実働 ${dur(total)}（打刻どおりの合計・退勤のある日だけ）</span></td></tr>`;
+        if (!rows.length) { html += `<tr><td colspan="12" class="sum-dim">この月の打刻・ピンはありません</td></tr>`; continue; }
+        for (const r of rows) {
+          const wd = r.workDate;
+          const dow = "日月火水木金土"[new Date(attDayStart(wd) + ATT_JST_MS).getUTCDay()];
+          const cls = r.issues.length ? (r.issues.some(x => x === "退勤なし" || x === "戻りなし" || x.startsWith("打刻なし") || x === "打刻の順番") ? "att-bad" : "att-warn") : "";
+          html += `<tr class="${cls}">`
+            + `<td>${wd.slice(5).replace("-", "/")}（${dow}）</td>`
+            + `<td>${t(r.ins, wd)}</td>`
+            + `<td>${r.noBreak ? "休憩なし" : t(r.bss, wd)}</td>`
+            + `<td>${r.noBreak ? "休憩なし" : t(r.bes, wd)}</td>`
+            + `<td>${t(r.outs, wd)}${r.ongoing ? `<span class="att-sub">勤務中</span>` : ""}</td>`
+            + `<td class="num">${r.workMin == null ? "" : r.workMin + "分"}</td>`
+            + `<td>${r.kind}</td>`
+            + `<td>${attAreaHtml(r.area)}</td>`
+            + `<td class="num">${r.pins || ""}</td>`
+            + `<td class="att-reason">${escAttr(r.reason)}</td>`
+            + `<td>${r.fix}</td>`
+            + `<td class="att-issue">${escAttr(r.issues.join("・"))}</td></tr>`;
+        }
+      }
+      const pc = attData.people.length;
+      document.getElementById("attMeta").textContent = `${attData.branch}・${attData.month}｜${pc}人｜要確認 ${issueDays}日`;
+      document.getElementById("attBody").innerHTML = html || `<tr><td colspan="12" class="sum-dim">${onlyIssues ? "要確認の日はありません" : "対象の人がいません"}</td></tr>`;
+      document.getElementById("attCsvBtn").disabled = !pc;
+    }
+    window.renderAttendance = renderAttendance;
+
+    // CSV（UTF-8 BOM 付き・1行1日）。打刻も修正も無い日（ピンだけの日）は出さない。
+    window.exportAttendanceCsv = () => {
+      if (!attData) return;
+      const rows = [];
+      for (const p of attData.people) {
+        for (const r of p.rows) {
+          if (!r.hasPunch && !r.fix) continue;
+          rows.push(attCsvCells(attData.branch, p.name, r));
+        }
+      }
+      const blob = new Blob([attCsvText(rows)], { type: "text/csv;charset=utf-8" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `勤怠_${attData.branch}_${attData.month}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+      showToast(`CSV を出力しました（${rows.length}行）`);
+    };
+
     // ===== アカウント管理（U-1 / U-2）— 管理者専用 =====
     // U-1：一覧・無効化・再有効化。U-2：調査員の新規作成・パスワード再発行。
     // 削除・admins付け外し・管理者の発行・氏名/拠点の編集はしない。
@@ -5791,6 +6097,17 @@
     /* アカウント管理（U-1）。モーダル外枠は .kouzu-modal 系を流用し、固有部分だけ定義する */
     .acct-btn { border-color:#64748b; color:#cbd5e1; }
     .acct-modal-box { width:min(960px,100%); max-height:calc(100vh - 32px); }
+    /* 勤怠（T-2b） */
+    .att-modal-box { width:min(1320px,100%); }
+    .att-table td { white-space:nowrap; }
+    .att-table td.att-reason { white-space:normal; min-width:160px; max-width:320px; font-size:11px; color:#475569; }
+    .att-table tr.att-person td { background:#f1f5f9; font-weight:700; color:#0f172a; }
+    .att-table tr.att-warn td { background:#fef3c7; }
+    .att-table tr.att-bad td { background:#fee2e2; }
+    .att-table td.att-issue { color:#b91c1c; font-weight:700; font-size:11px; }
+    .att-table tr.att-warn td.att-issue { color:#92400e; }   /* 黄色の行（再出勤・範囲外・位置なし）は濃い黄土色 */
+    .att-sub { margin-left:8px; font-size:11px; font-weight:400; color:#64748b; }
+    .att-offline { font-size:10px; padding:0 4px; border:1px solid #94a3b8; border-radius:4px; color:#475569; background:#fff; }
     .acct-meta { font-size:12px; color:#475569; }
     .acct-note { font-size:11px; color:#64748b; }
     .acct-table-wrap { overflow:auto; border:1px solid #e2e8f0; border-radius:6px; min-height:120px; }
@@ -5968,6 +6285,7 @@
     <button class="layer-btn acct-btn" id="acctBtn" style="display:none" onclick="openAccountModal()" title="調査員アカウントの一覧・無効化／再有効化（管理者専用）">👤 アカウント管理</button>
     <!-- 調査集計（管理者専用）。調査員×日の件数・ペース・打刻位置。周回管理と同じく既定 display:none。 -->
     <button class="layer-btn acct-btn" id="sumBtn" style="display:none" onclick="openSurveySummary()" title="調査員×日の件数・ペース・離れ打ちの集計">📊 調査集計</button>
+    <button class="layer-btn acct-btn" id="attBtn" style="display:none" onclick="openAttendance()" title="タイムカードの月×人の一覧・CSV出力（管理者専用）">🕒 勤怠</button>
     <!-- 除外エリア（管理者専用）。地図で多角形を描き、範囲内のピンを Excel 出力から外す。既定 display:none。 -->
     <button class="layer-btn zone-btn" id="zoneBtn" style="display:none" onclick="toggleZonePanel()" title="寺社所有地など調査不要な区画を描く／直す／消す（管理者専用）">🚫 除外エリア</button>
     <!-- 既定ON・記憶しない（開き直すたびONから）。件数は出力と同じ対象（チェックがあれば選択分）で数える。 -->
@@ -6251,6 +6569,28 @@
       </table>
     </div>
     <div class="kouzu-modal-actions"><button class="kouzu-cancel" onclick="closeSurveySummary()">閉じる</button></div>
+  </div>
+</div>
+
+<!-- 勤怠（T-2b・管理者専用・読むだけ）。自店だけ。オーナーだけ拠点を切り替えられる -->
+<div id="attModal" class="kouzu-modal" style="display:none">
+  <div class="kouzu-modal-box acct-modal-box att-modal-box">
+    <div class="kouzu-modal-title">🕒 勤怠（月×人）</div>
+    <div class="sum-ctl">
+      拠点 <select id="attBranch" onchange="loadAttendance()"></select>
+      月 <input type="month" id="attMonth" onchange="loadAttendance()">
+      <label><input type="checkbox" id="attOnlyIssues" onchange="renderAttendance()"> 要確認だけ</label>
+      <span class="acct-meta" id="attMeta"></span>
+      <button class="sum-xlsx" id="attCsvBtn" onclick="exportAttendanceCsv()" disabled>CSV出力</button>
+    </div>
+    <div class="acct-note">時刻は打刻どおり（電波が無いときの打刻は押した時刻）。取消・追加・休憩なしの修正は反映した後の値です。実働＝退勤−出勤−休憩の打刻どおりの差で、休憩の自動控除はしません（給与計算は HM Cloud）。赤＝退勤なし・戻りなし・打刻の順番・打刻なし（ピンあり）、黄＝再出勤・範囲外・位置なし。「圏外」は電波が無いときの打刻で、時刻はスマホの時計の時刻です（CSV は「範囲外/位置なし」の列に入ります）。翌日にかかった時刻は「翌1:10」（CSV は 25:10）。CSV は打刻か修正のある日だけを1行1日で出します。</div>
+    <div class="acct-table-wrap">
+      <table class="acct-table att-table">
+        <thead><tr><th>日付</th><th>出勤</th><th>休憩開始</th><th>休憩終了</th><th>退勤</th><th>実働</th><th>区分</th><th>範囲外/位置なし</th><th>ピン</th><th>理由</th><th>修正</th><th>要確認</th></tr></thead>
+        <tbody id="attBody"></tbody>
+      </table>
+    </div>
+    <div class="kouzu-modal-actions"><button class="kouzu-cancel" onclick="closeAttendance()">閉じる</button></div>
   </div>
 </div>
 
