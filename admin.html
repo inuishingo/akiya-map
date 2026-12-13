@@ -4805,7 +4805,7 @@
       const day = (email, workDate) => {
         const k = email + "|" + workDate;
         let d = days.get(k);
-        if (!d) days.set(k, d = { email, workDate, events: [], reasons: [], noBreak: false, fixed: false, selfUndo: false });
+        if (!d) days.set(k, d = { email, workDate, events: [], reasons: [], fixReasons: [], noBreak: false, fixed: false, selfUndo: false });
         return d;
       };
       for (const p of punches) {
@@ -4814,12 +4814,14 @@
         if (voided.has(p.id)) continue;
         d.events.push({ id: p.id, type: p.type, ms: p.ms, mode: p.mode, inArea: p.inArea, hasGeo: p.hasGeo, offline: !!p.offline, source: p.source });
         if (p.reason && p.reason.trim()) d.reasons.push(p.reason.trim());
+        // CSV の「修正理由」：管理者が足した打刻の理由（アルリット取込の定型文・本人の範囲外の理由は入れない）
+        if (p.source === "admin" && p.reason && p.reason.trim()) d.fixReasons.push(p.reason.trim());
       }
       for (const f of fixes) {
         const d = day(f.email, f.workDate);
         const self = f.action === "void" && f.by === f.email;
         if (self) d.selfUndo = true; else d.fixed = true;
-        if (!self && f.reason && f.reason.trim()) d.reasons.push("［修正］" + f.reason.trim());
+        if (!self && f.reason && f.reason.trim()) { d.reasons.push("［修正］" + f.reason.trim()); d.fixReasons.push(f.reason.trim()); }
         if (f.action === "add" && !voided.has(f.id) && ATT_TYPES.includes(f.type) && f.ms != null) {
           d.events.push({ id: f.id, type: f.type, ms: f.ms, mode: null, inArea: null, hasGeo: null, source: "fix" });
         }
@@ -4870,14 +4872,53 @@
         reason: [...new Set(d.reasons)].join(" ／ "),   // 同じ理由（管理者が出勤・退勤を同じ理由で足した等）は1回だけ
         fix: d.fixed ? "修正あり" : d.selfUndo ? "本人取消" : "",
         pins: pinCount, hasPunch: ev.length > 0, issues,
+        // CSV 用：出勤〜退勤の組、押した休憩（戻りのない休憩は終わりが null）、退勤のない出勤、修正理由
+        pairs, breaks: openBreak != null ? [...breaks, [openBreak, null]] : breaks, openIn: openIn != null,
+        arlit, fixReasons: [...new Set(d.fixReasons || [])],
       };
     }
-    // CSV の1行（1行1日）。列は 拠点, 氏名, email, 日付, 出勤, 休憩開始, 休憩終了, 退勤, 実働分, 区分, 範囲外/位置なし, 理由, 修正あり
-    const ATT_CSV_HEAD = ["拠点", "氏名", "email", "日付", "出勤", "休憩開始", "休憩終了", "退勤", "実働分", "区分", "範囲外/位置なし", "理由", "修正あり"];
-    function attCsvCells(branch, name, r) {
-      const t = list => list.map(ms => attHM(ms, r.workDate, true)).join(" / ");
-      return [branch, name, r.email, r.workDate, t(r.ins), r.noBreak ? "休憩なし" : t(r.bss), r.noBreak ? "休憩なし" : t(r.bes), t(r.outs),
-              r.workMin == null ? "" : String(r.workMin), r.kind, r.area, r.reason, r.fix];
+    // CSV（人が見て確かめる用。仕様書「勤怠CSVの形式」2026-12-13）。HM Cloud は Firestore を直接読むので照合用の列は入れない。
+    //   1行1日。列は 氏名, 日付, 曜日, 出勤, 退勤, 休憩（打刻）, 拘束時間, 注意, 修正理由
+    const ATT_CSV_HEAD = ["氏名", "日付", "曜日", "出勤", "退勤", "休憩（打刻）", "拘束時間", "注意", "修正理由"];
+    // 時刻 HH:MM（0埋め）。勤務日の翌日にかかった時刻は 25:10 の形
+    function attHHMM(ms, workDate) {
+      const min = Math.floor((ms - attDayStart(workDate)) / 60000);
+      return `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
+    }
+    // 氏名：名簿の名前の空白（半角・全角・連続）を全角スペース1つにそろえるだけ。空白の無い名前はそのまま（名簿の側で直す）
+    function attCsvName(name) {
+      return String(name == null ? "" : name).trim().replace(/[\s　]+/g, "　");
+    }
+    // テスト用アカウント：メールの @ の前に test を含む（test@・ztest@ など）か、表示名が「テスト」で始まる
+    function attIsTestAccount(email, name) {
+      return /test/i.test(String(email || "").split("@")[0]) || /^テスト/.test(String(name || "").trim());
+    }
+    // CSV に出す人と並び。出すのは、その月に打刻（アルリット取込・管理者の追加・修正を含む）がある人だけ。テスト用は出さない。
+    //   業務委託は打刻しないので自然に出ない。並びは名簿の順（displayNames の order。無い人は後ろ）→ 同じなら氏名。
+    //   people: [{email, name, order, rows: attDayRow の結果[]}]
+    function attCsvPeople(people) {
+      const ord = p => Number.isFinite(Number(p.order)) && p.order !== null && p.order !== "" ? Number(p.order) : Infinity;
+      return people.filter(p => (p.rows || []).some(r => r.hasPunch || r.fix) && !attIsTestAccount(p.email, p.name))
+        .sort((a, b) => (ord(a) - ord(b)) || String(a.name).localeCompare(String(b.name), "ja") || (a.email < b.email ? -1 : 1));
+    }
+    function attCsvCells(name, r) {
+      const wd = r.workDate;
+      const dow = "日月火水木金土"[new Date(attDayStart(wd) + ATT_JST_MS).getUTCDay()];
+      const t = list => list.map(ms => attHHMM(ms, wd)).join(";");
+      // 休憩（打刻）：押した休憩を全部 HH:MM-HH:MM。戻りが無い休憩は HH:MM-。「休憩なし」の修正がある日は出さない（注意に修正あり）
+      const brk = r.noBreak ? "" : r.breaks.map(([a, b]) => attHHMM(a, wd) + "-" + (b == null ? "" : attHHMM(b, wd))).join(";");
+      // 拘束時間：退勤−出勤（休憩は引かない）。再出勤の日は組ごとに足す。退勤の無い出勤が残っていれば空欄
+      const span = r.pairs.length && !r.openIn ? r.pairs.reduce((s, [a, b]) => s + Math.floor((b - a) / 60000), 0) : null;
+      const note = [
+        r.issues.includes("退勤なし") ? "退勤なし" : "",
+        r.area.split("・").includes("範囲外") ? "範囲外" : "",
+        r.area.split("・").includes("位置なし") ? "位置なし" : "",
+        r.fix === "修正あり" ? "修正あり" : "",
+        r.arlit ? "アルリット取込" : "",
+      ].filter(Boolean).join("・");
+      return [attCsvName(name), wd, dow, t(r.ins), t(r.outs), brk,
+              span == null ? "" : `${Math.floor(span / 60)}:${String(span % 60).padStart(2, "0")}`,
+              note, r.fix === "修正あり" ? r.fixReasons.join(" ／ ") : ""];
     }
     // CSV の1セル。Excel で式として動かないよう、= + - @ で始まる文字は ' を前に付ける（時刻・数字は付けない）。
     function attCsvCell(v) {
@@ -4948,7 +4989,7 @@
         const dates = new Set(p.days.keys());
         for (const k of pinCount.keys()) if (k.startsWith(p.email + "|")) dates.add(k.slice(p.email.length + 1));
         const rows = [...dates].sort().map(wd =>
-          attDayRow(p.days.get(wd) || { email: p.email, workDate: wd, events: [], reasons: [], noBreak: false, fixed: false, selfUndo: false },
+          attDayRow(p.days.get(wd) || { email: p.email, workDate: wd, events: [], reasons: [], fixReasons: [], noBreak: false, fixed: false, selfUndo: false },
                     pinCount.get(p.email + "|" + wd) || 0, now));
         return { ...p, rows };
       }).sort((a, b) => a.name.localeCompare(b.name, "ja"));
@@ -5036,7 +5077,7 @@
           if (!p) {
             const d = dn.get(email);
             const t = d && d.punchType;
-            people.set(email, p = { email, name: (d && d.name) || email,
+            people.set(email, p = { email, name: (d && d.name) || email, order: d ? d.order : undefined,
                                      punchType: t === "office" ? "事務所打刻" : t === "direct" ? "直行打刻" : "打刻なし", days: new Map() });
           }
           return p;
@@ -5123,13 +5164,14 @@
     window.renderAttendance = renderAttendance;
 
     // CSV（UTF-8 BOM 付き・1行1日）。打刻も修正も無い日（ピンだけの日）は出さない。
+    //   出す人・並びは attCsvPeople（その月に打刻がある人・テスト用は出さない・名簿の順）。「来ていない人も表示」には左右されない。
     window.exportAttendanceCsv = () => {
       if (!attData) return;
       const rows = [];
-      for (const p of attVisiblePeople()) {
+      for (const p of attCsvPeople(attData.people)) {
         for (const r of p.rows) {
           if (!r.hasPunch && !r.fix) continue;
-          rows.push(attCsvCells(attData.branch, p.name, r));
+          rows.push(attCsvCells(p.name, r));
         }
       }
       const blob = new Blob([attCsvText(rows)], { type: "text/csv;charset=utf-8" });
