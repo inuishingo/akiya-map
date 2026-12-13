@@ -5064,6 +5064,13 @@
       return area.split("・").filter(Boolean)
         .map(x => x === "圏外" ? `<span class="att-offline" title="電波が無いときの打刻。時刻はスマホの時計の時刻">圏外</span>` : x).join("・");
     }
+    // 一覧・CSV に出す人。その月に打刻・修正・ピンが1件もない人（来ていない人）は、
+    //   「来ていない人も表示」がオフ（既定）なら出さない。オンなら全員（後から打刻を足すとき用）。
+    //   attData.people は全員のまま持つ（修正画面は来ていない人も開けるように）。
+    function attVisiblePeople() {
+      if (!attData) return [];
+      return document.getElementById("attShowAbsent").checked ? attData.people : attData.people.filter(p => p.rows.length);
+    }
     function renderAttendance() {
       if (!attData) return;
       const onlyIssues = document.getElementById("attOnlyIssues").checked;
@@ -5071,10 +5078,13 @@
       const dur = m => m == null ? "" : `${Math.floor(m / 60)}:${String(m % 60).padStart(2, "0")}`;
       let issueDays = 0, html = "";
       const canFix = attCanFix();
-      for (const p of attData.people) {
+      const visible = attVisiblePeople();
+      let pc = 0;   // 見出しの人数＝実際に表示している人数
+      for (const p of visible) {
         const rows = onlyIssues ? p.rows.filter(r => r.issues.length) : p.rows;
         issueDays += p.rows.filter(r => r.issues.length).length;
         if (onlyIssues && !rows.length) continue;
+        pc++;
         const workDays = p.rows.filter(r => r.ins.length).length;
         const total = p.rows.reduce((s, r) => s + (r.workMin || 0), 0);
         html += `<tr class="att-person"><td colspan="13">${escAttr(p.name)}<span class="att-sub">${escAttr(p.email)}・${p.punchType}・出勤 ${workDays}日・実働 ${dur(total)}（打刻どおりの合計・退勤のある日だけ）</span>`
@@ -5101,11 +5111,10 @@
             + `<td>${canFix ? `<button class="att-fix-btn" data-email="${escAttr(p.email)}" data-wd="${wd}" onclick="openAttFix(this.dataset.email, this.dataset.wd)">修正</button>` : ""}</td></tr>`;
         }
       }
-      const pc = attData.people.length;
       document.getElementById("attMeta").textContent = `${attData.branch}・${attData.month}｜${pc}人｜要確認 ${issueDays}日`
         + (canFix ? "" : "｜他店は見るだけ（修正はその店の管理者）");
       document.getElementById("attBody").innerHTML = html || `<tr><td colspan="13" class="sum-dim">${onlyIssues ? "要確認の日はありません" : "対象の人がいません"}</td></tr>`;
-      document.getElementById("attCsvBtn").disabled = !pc;
+      document.getElementById("attCsvBtn").disabled = !visible.length;
       const note = document.getElementById("attPinsNote");
       note.textContent = attData.pinsFailed ? "ピンを読み込めませんでした（ピン数と「打刻なし（ピンあり）」の赤は出ていません。開き直してください）"
         : !attData.pinsReady ? "ピンを読み込み中…（ピン数と赤の判定は読み込み後に出ます）" : "";
@@ -5117,7 +5126,7 @@
     window.exportAttendanceCsv = () => {
       if (!attData) return;
       const rows = [];
-      for (const p of attData.people) {
+      for (const p of attVisiblePeople()) {
         for (const r of p.rows) {
           if (!r.hasPunch && !r.fix) continue;
           rows.push(attCsvCells(attData.branch, p.name, r));
@@ -6880,6 +6889,7 @@
       拠点 <select id="attBranch" onchange="loadAttendance()"></select>
       月 <input type="month" id="attMonth" onchange="loadAttendance()">
       <label><input type="checkbox" id="attOnlyIssues" onchange="renderAttendance()"> 要確認だけ</label>
+      <label title="その月に打刻・修正・ピンが1件もない人も出す（後から打刻を足すとき用）"><input type="checkbox" id="attShowAbsent" onchange="renderAttendance()"> 来ていない人も表示</label>
       <span class="acct-meta" id="attMeta"></span>
       <button class="sum-xlsx" id="attCsvBtn" onclick="exportAttendanceCsv()" disabled>CSV出力</button>
     </div>
