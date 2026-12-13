@@ -5141,6 +5141,17 @@
     const ATT_SRC_LABEL = { app: "アプリ", admin: "管理者が追加", fix: "修正で追加", arlit: "アルリット" };
     let attFix = null;      // { email, name } 修正画面の相手
     let attFixBusy = false;
+    // 理由のボタン（押すとその文が欄に入る。そのあと書き足してよい）。理由が必須なのは変えない
+    const ATT_FIX_REASONS = ["アルリットから転記", "本人から打刻忘れの申告", "休憩の申告", "押し間違い"];
+    let attFixLastReason = "";   // この画面を開いている間、前回記録に使った理由（再読込で消える）
+    window.attFixPickReason = (i) => {
+      const t = ATT_FIX_REASONS[i];
+      if (!t) return;
+      const el = document.getElementById("attFixReason");
+      el.value = t;
+      el.focus();
+      el.setSelectionRange(t.length, t.length);   // 続けて書き足せるよう末尾にカーソル
+    };
     function attCanFix() { return !!attData && attData.branch === myBranch; }
     function attFixPerson() { return attData && attFix ? attData.people.find(p => p.email === attFix.email) : null; }
 
@@ -5154,7 +5165,7 @@
       dt.min = attData.month + "-01";
       dt.max = attData.month + "-" + String(new Date(Date.UTC(y, m, 0)).getUTCDate()).padStart(2, "0");
       dt.value = workDate || "";
-      document.getElementById("attFixReason").value = "";
+      document.getElementById("attFixReason").value = attFixLastReason;
       document.getElementById("attFixTime").value = "";
       document.getElementById("attFixNext").checked = false;
       document.getElementById("attFixModal").style.display = "flex";
@@ -5208,7 +5219,8 @@
           reason, by: String(auth.currentUser.email || "").toLowerCase(), createdAt: serverTimestamp(),
         });
         showToast(`修正を記録しました（${summary}）`);
-        document.getElementById("attFixReason").value = "";
+        attFixLastReason = reason;   // 次の修正にも同じ理由を最初から入れておく（変えるときは書き換える）
+        document.getElementById("attFixReason").value = reason;
         document.getElementById("attFixTime").value = "";
         document.getElementById("attFixNext").checked = false;
         attFixBusy = false;
@@ -6390,6 +6402,9 @@
     .att-fix-ev button, #attFixAddBtn, #attFixNoBreakBtn { margin-left:auto; font-size:12px; padding:3px 10px; border:1px solid #cbd5e1; border-radius:6px; background:#fff; cursor:pointer; }
     #attFixAddBtn, #attFixNoBreakBtn { margin-left:0; }
     .att-fix-box button:disabled { color:#94a3b8; cursor:default; }
+    .att-fix-reasons { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:6px; }
+    .att-fix-reasons button { font-size:12px; padding:3px 10px; border:1px solid #cbd5e1; border-radius:14px; background:#f8fafc; color:#1e293b; cursor:pointer; }
+    .att-fix-reasons button:hover { background:#e2e8f0; }
     #attFixReason { width:100%; min-height:56px; box-sizing:border-box; font-size:13px; padding:6px; border:1px solid #cbd5e1; border-radius:6px; font-family:inherit; }
     .att-pins-note { background:#fef3c7; color:#92400e; font-weight:700; }
     .att-offline { font-size:10px; padding:0 4px; border:1px solid #94a3b8; border-radius:4px; color:#475569; background:#fff; }
@@ -6897,6 +6912,12 @@
     <div class="att-fix-sec">休憩</div>
     <div class="sum-ctl"><button id="attFixNoBreakBtn" onclick="attFixNoBreak()">休憩なしにする</button><span class="att-sub" id="attFixNoBreakNote"></span></div>
     <div class="att-fix-sec">理由（必須・どの修正にも付きます）</div>
+    <div class="att-fix-reasons">
+      <button type="button" onclick="attFixPickReason(0)">アルリットから転記</button>
+      <button type="button" onclick="attFixPickReason(1)">本人から打刻忘れの申告</button>
+      <button type="button" onclick="attFixPickReason(2)">休憩の申告</button>
+      <button type="button" onclick="attFixPickReason(3)">押し間違い</button>
+    </div>
     <textarea id="attFixReason" maxlength="500" placeholder="例：退勤忘れ。LINEで 17:00 と報告"></textarea>
     <div class="acct-note">修正は記録を足すだけで、元の打刻は消えません。記録した修正も消せないので、間違えたときは「取消」をもう1件足して直します。時刻の直しは「取消」と「追加」の2件で行います。</div>
     <div class="kouzu-modal-actions"><button class="kouzu-cancel" onclick="closeAttFix()">閉じる</button></div>
