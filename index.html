@@ -990,12 +990,13 @@
           if (r == null) return;   // やめた（何も記録しない）
           reasons.push(r);
         }
-        const geo = await punchGetGeo();
+        const geo = await punchGetGeo();   // 位置はどの打刻でも記録する（取れなければ null）
         let inArea = null;
-        // 事務所打刻：範囲内（inArea:true）と確かめられたときだけ確認なしで記録する。
+        // 事務所打刻の出勤・退勤：範囲内（inArea:true）と確かめられたときだけ確認なしで記録する。
         //   範囲外は inArea:false、位置なし・打刻場所が読めないときは inArea:null で、どれも理由が必須
         //   （位置情報の許可を切って範囲チェックを素通りさせないため）。直行打刻は判定しない（inArea:null・確認なし）。
-        if (punchMode === "office") {
+        //   休憩・戻りは現地で押すので判定しない（2026-12-17）：位置だけ記録・inArea:null・理由は求めない（rules も同じ）。
+        if (punchMode === "office" && (type === "in" || type === "out")) {
           let ask = null;
           if (!geo) {
             ask = ["位置情報が取れませんでした",

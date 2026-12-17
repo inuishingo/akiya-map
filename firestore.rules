@@ -224,6 +224,8 @@ service cloud.firestore {
     //   事務所打刻（office）は、範囲内（inArea:true）以外は理由が必須。
     //     inArea:false＝範囲外／inArea:null＝位置が取れない・打刻場所が読めない（位置情報の許可を切って素通りさせない）。
     //   直行（direct）は範囲を判定しないので inArea は null、理由は要らない。
+    //   休憩・戻り（break_start/break_end）は現地で押すので、事務所打刻でも理由は要らない（2026-12-17）。
+    //     アプリは位置だけ記録して inArea:null を送る。古い端末が送る inArea:true/false も通す（理由は問わない）。
     //   出勤（in）：理由なしで作れるのは、その勤務日の決まった ID（in_{uid}_{workDate}）だけ。
     //     打刻は追加のみ＝この ID は1日1回しか使えない。2回目以降の出勤（退勤後の再出勤など）は別 ID になり、理由が必須。
     function selfPunchOk(d, punchId) {
@@ -244,7 +246,7 @@ service cloud.firestore {
         && (d.inArea == null || d.inArea is bool)
         && (d.mode != 'direct' || d.inArea == null)
         && d.reason is string && d.reason.size() <= 500
-        && (d.mode != 'office' || d.inArea == true || d.reason.trim().size() > 0)
+        && (d.mode != 'office' || d.type in ['break_start', 'break_end'] || d.inArea == true || d.reason.trim().size() > 0)
         && (d.type != 'in' || d.reason.trim().size() > 0 || punchId == 'in_' + request.auth.uid + '_' + d.workDate)
         && d.branch == userBranch();
     }
