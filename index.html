@@ -743,6 +743,7 @@
     let punchInflight = new Map(); // 送信中 id -> Promise
     let punchLoaded = false;       // 一度でも状態を確定できたか（サーバー or 端末の控え）
     let punchBusy = false;
+    let punchLocating = false;   // 打刻の位置を測っている間（バーに「位置を確認中…」）
     let punchSyncing = false;
     let punchTimer = null;
     let punchSite = undefined;     // punch_sites/{branch}。undefined＝未取得／null＝未設定
@@ -804,7 +805,7 @@
     }
     function resetPunch() {
       punchMode = "none"; punchServer = []; punchFixes = []; punchLocalVoids = []; punchQueue = [];
-      punchLoaded = false; punchSite = undefined; punchBusy = false;
+      punchLoaded = false; punchSite = undefined; punchBusy = false; punchLocating = false;
       if (punchTimer) { clearInterval(punchTimer); punchTimer = null; }
       hidePunchUndo();
       const bar = document.getElementById("punchBar");
@@ -844,28 +845,76 @@
       renderPunch();
     }
 
-    // 位置：60秒以内の測位があれば使い、無ければ1回だけ取る（最大約9秒）。取れなければ null（打刻は止めない）。
+    // ── 打刻の位置（2026-12-17 見直し）──
+    //   以前は「60秒以内の測位」を誤差を見ずに使っていた。その測位は追従OFF中の低精度watch（誤差100m超もある）の
+    //   ことが多く、事務所の近くでも範囲外になった。今は打刻のたびに高精度で測り直し、いちばん良い値で判定する。
+    const PUNCH_GEO_REUSE_ACC = 30;      // 直前の測位を使い回すのは、誤差30m以内
+    const PUNCH_GEO_REUSE_MS = 15000;    //   かつ15秒以内のときだけ
+    const PUNCH_GEO_GOOD_ACC = 20;       // 測り直しで誤差20m以内が出たら、すぐ判定する
+    const PUNCH_GEO_WAIT_MS = 10000;     // 測り直しは最大10秒。それまでのいちばん良い値を使う
+    const PUNCH_ACC_CREDIT_MAX = 50;     // 判定で見込む誤差の上限（誤差±1000mでも通る、を防ぐ）
+    // 範囲の判定：「距離 − 誤差（最大50m）≤ 半径」なら範囲内。誤差が分からないときは距離だけで判定。
+    function punchInArea(dist, accuracyM, radiusM) {
+      const credit = Number.isFinite(accuracyM) ? Math.min(Math.max(accuracyM, 0), PUNCH_ACC_CREDIT_MAX) : 0;
+      return dist - credit <= radiusM;
+    }
+    // エミュレータ確認用の仮の位置（localhost かつ ?emu=1 のときだけ。本番URLでは効かない）。
+    //   ?emu=1&fakeGeo=緯度,経度,誤差|緯度,経度,誤差|…  → 1.5秒おきに順に測位が来たことにする。
+    //   例：誤差が大きい値のあと良い値が来る＝「測り直し」の確認。fakeGeo=none は測位が来ない（位置なし）。
+    const PUNCH_FAKE_GEO = (() => {
+      if (!IS_EMULATOR) return null;
+      const v = new URLSearchParams(location.search).get("fakeGeo");
+      if (v == null) return null;
+      if (v === "none") return [];
+      return v.split("|").map(s => s.split(",").map(Number)).filter(a => a.length === 3 && a.every(Number.isFinite));
+    })();
+    if (PUNCH_FAKE_GEO) console.warn("[emulator] 打刻の位置は仮の値（fakeGeo）", PUNCH_FAKE_GEO);
+    function punchWatch(onPos, onErr, opts) {
+      if (PUNCH_FAKE_GEO) {
+        const timers = PUNCH_FAKE_GEO.map(([lat, lng, acc], i) => setTimeout(() =>
+          onPos({ coords: { latitude: lat, longitude: lng, accuracy: acc }, timestamp: Date.now() }), 1500 * (i + 1)));
+        return () => timers.forEach(clearTimeout);
+      }
+      const id = navigator.geolocation.watchPosition(onPos, onErr, opts);
+      return () => { try { navigator.geolocation.clearWatch(id); } catch (e) {} };
+    }
+    // 位置：誤差30m以内・15秒以内の測位があれば使う。無ければ高精度で最大10秒測り、誤差20m以内が出たらそこで決める。
+    //   10秒たったら、それまででいちばん誤差の小さい値。1つも来なければ60秒以内の測位、それも無ければ null（打刻は止めない）。
     function punchGetGeo() {
       return new Promise(resolve => {
-        const f = lastDeviceFix;
-        if (f && Date.now() - f.at < MY_LOCATION_STALE_MS) {
-          return resolve({ lat: f.lat, lng: f.lng, accuracyM: Number.isFinite(f.acc) ? Math.round(f.acc) : null });
+        const asGeo = f => ({ lat: f.lat, lng: f.lng, accuracyM: Number.isFinite(f.acc) ? Math.round(f.acc) : null });
+        const f = PUNCH_FAKE_GEO ? null : lastDeviceFix;
+        if (f && Date.now() - f.at < PUNCH_GEO_REUSE_MS && Number.isFinite(f.acc) && f.acc <= PUNCH_GEO_REUSE_ACC) {
+          return resolve(asGeo(f));
         }
-        if (!navigator.geolocation) return resolve(null);
-        let done = false;
-        const fin = v => { if (!done) { done = true; resolve(v); } };
-        setTimeout(() => fin(null), 9000);
+        if (!PUNCH_FAKE_GEO && !navigator.geolocation) return resolve(null);
+        let best = null, done = false, stop = null, timer = null;
+        const fin = () => {
+          if (done) return;
+          done = true; clearTimeout(timer); if (stop) stop();
+          punchLocating = false; renderPunch();
+          if (best) return resolve(asGeo(best));
+          const g = PUNCH_FAKE_GEO ? null : lastDeviceFix;   // 測れなかったときは60秒以内の測位（判定で誤差を見込む）
+          resolve(g && Date.now() - g.at < MY_LOCATION_STALE_MS ? asGeo(g) : null);
+        };
+        punchLocating = true; renderPunch();
+        timer = setTimeout(fin, PUNCH_GEO_WAIT_MS);
         try {
-          navigator.geolocation.getCurrentPosition(
+          stop = punchWatch(
             pos => {
-              try { recordDeviceFix(pos); } catch (e) {}
+              if (done) return;
+              if (!PUNCH_FAKE_GEO) { try { recordDeviceFix(pos); } catch (e) {} }
               const acc = pos.coords.accuracy;
-              fin({ lat: pos.coords.latitude, lng: pos.coords.longitude, accuracyM: Number.isFinite(acc) ? Math.round(acc) : null });
+              if (Number.isFinite(acc) && acc > GEO_MAX_ACCURACY) return;   // 粗すぎる測位は使わない
+              const cur = { lat: pos.coords.latitude, lng: pos.coords.longitude, acc: Number.isFinite(acc) ? acc : null };
+              if (!best || (cur.acc != null && (best.acc == null || cur.acc < best.acc))) best = cur;
+              if (cur.acc != null && cur.acc <= PUNCH_GEO_GOOD_ACC) fin();
             },
-            () => fin(null),
-            { enableHighAccuracy: true, timeout: 8000, maximumAge: 30000 }
+            err => { if (err && err.code === 1) fin(); },   // 許可なしは待っても来ない。それ以外は10秒まで待つ
+            { enableHighAccuracy: true, timeout: PUNCH_GEO_WAIT_MS, maximumAge: 0 }
           );
-        } catch (e) { fin(null); }
+          if (done && stop) stop();   // 同期で終わった場合の後始末
+        } catch (e) { fin(); }
       });
     }
     // 打刻場所。ログイン時に先読みし、端末にも控える（電波がない時の打刻で「読めない」にしないため）。
@@ -960,10 +1009,11 @@
                      "このまま打刻する場合は理由を書いてください。管理者が確認します。"];
             } else {
               const dist = distanceM(site.lat, site.lng, geo.lat, geo.lng);
-              inArea = dist <= (Number(site.radiusM) || 100);
+              inArea = punchInArea(dist, geo.accuracyM, Number(site.radiusM) || 100);
               if (!inArea) {
                 ask = ["打刻可能範囲外です",
-                       `事務所から約${punchDistText(dist)} 離れています。`,
+                       `事務所から約${punchDistText(dist)} 離れています` +
+                         (Number.isFinite(geo.accuracyM) ? `（位置の誤差 ±${punchDistText(geo.accuracyM)}）。` : "。"),
                        "位置がずれている・事務所以外で打刻が必要などの場合は、理由を書いて打刻してください。範囲外の印が付き、管理者が確認します。"];
               }
             }
@@ -1154,6 +1204,7 @@
       const statusEl = document.getElementById("punchStatus");
       let text;
       if (!punchLoaded) text = "打刻の状態を確認中…";
+      else if (punchLocating) text = "位置を確認中…（最大10秒）";
       else if (!st.session) text = "未出勤";
       else {
         const evs = punchEvents().filter(e => e.workDate === st.session.workDate);
