@@ -858,6 +858,30 @@
       const credit = Number.isFinite(accuracyM) ? Math.min(Math.max(accuracyM, 0), PUNCH_ACC_CREDIT_MAX) : 0;
       return dist - credit <= radiusM;
     }
+    // 打刻場所を「打刻できる場所の一覧」にそろえる（2026-12-18）。
+    //   points:[{name,lat,lng,radiusM}] があればそれを使う（事務所＋駐車場など）。
+    //   無ければ今までの lat/lng/radiusM を1か所として使う（京都など。古いアプリも lat/lng を読むので消さない）。
+    function punchSitePoints(d) {
+      if (!d) return null;
+      const pts = Array.isArray(d.points)
+        ? d.points.filter(p => p && Number.isFinite(p.lat) && Number.isFinite(p.lng))
+            .map(p => ({ name: String(p.name || ""), lat: p.lat, lng: p.lng, radiusM: Number(p.radiusM) || 100 }))
+        : [];
+      if (pts.length) return { points: pts, multi: true };   // multi：範囲外の文言を「事務所・駐車場から」にする
+      if (Number.isFinite(d.lat) && Number.isFinite(d.lng))
+        return { points: [{ name: "事務所", lat: d.lat, lng: d.lng, radiusM: Number(d.radiusM) || 100 }], multi: false };
+      return null;
+    }
+    // どれか1か所で範囲内なら範囲内。dist はいちばん近い場所までの距離（範囲外の画面に出す）。
+    function punchSiteCheck(site, geo) {
+      let inArea = false, dist = Infinity;
+      for (const p of site.points) {
+        const d = distanceM(p.lat, p.lng, geo.lat, geo.lng);
+        if (d < dist) dist = d;
+        if (punchInArea(d, geo.accuracyM, p.radiusM)) inArea = true;
+      }
+      return { inArea, dist };
+    }
     // エミュレータ確認用の仮の位置（localhost かつ ?emu=1 のときだけ。本番URLでは効かない）。
     //   ?emu=1&fakeGeo=緯度,経度,誤差|緯度,経度,誤差|…  → 1.5秒おきに順に測位が来たことにする。
     //   例：誤差が大きい値のあと良い値が来る＝「測り直し」の確認。fakeGeo=none は測位が来ない（位置なし）。
@@ -924,14 +948,15 @@
       try {
         const s = await getDoc(doc(db, "punch_sites", punchBranch));
         const d = s.exists() ? s.data() : null;
-        punchSite = (d && Number.isFinite(d.lat) && Number.isFinite(d.lng))
-          ? { lat: d.lat, lng: d.lng, radiusM: Number(d.radiusM) || 100 } : null;
-        try { localStorage.setItem(punchSiteKey(), JSON.stringify(punchSite)); } catch (e) {}
+        punchSite = punchSitePoints(d);
+        // 控えは元の値（lat/lng/radiusM/points）のまま残し、読むときにそろえ直す
+        try { localStorage.setItem(punchSiteKey(), JSON.stringify(punchSite && { lat: d.lat, lng: d.lng, radiusM: d.radiusM, points: d.points || null })); } catch (e) {}
       } catch (e) {
         // 読めなかった時は端末の控えを使う（控えも無ければ今回だけ「読めない」。次の打刻で読み直す）
+        //   前の版の控え（{lat,lng,radiusM}）もそのまま読める。
         try {
-          const c = JSON.parse(localStorage.getItem(punchSiteKey()) || "null");
-          if (c && Number.isFinite(c.lat) && Number.isFinite(c.lng)) return c;
+          const c = punchSitePoints(JSON.parse(localStorage.getItem(punchSiteKey()) || "null"));
+          if (c) return c;
         } catch (e2) {}
         return null;
       }
@@ -1009,11 +1034,12 @@
                      "事務所の位置が読めないため、範囲の内か外かを判定できません。",
                      "このまま打刻する場合は理由を書いてください。管理者が確認します。"];
             } else {
-              const dist = distanceM(site.lat, site.lng, geo.lat, geo.lng);
-              inArea = punchInArea(dist, geo.accuracyM, Number(site.radiusM) || 100);
+              const chk = punchSiteCheck(site, geo);   // 事務所・駐車場のどれか1か所で範囲内ならOK
+              const dist = chk.dist;
+              inArea = chk.inArea;
               if (!inArea) {
                 ask = ["打刻可能範囲外です",
-                       `事務所から約${punchDistText(dist)} 離れています` +
+                       `${site.multi ? "事務所・駐車場" : "事務所"}から約${punchDistText(dist)} 離れています` +
                          (Number.isFinite(geo.accuracyM) ? `（位置の誤差 ±${punchDistText(geo.accuracyM)}）。` : "。"),
                        "位置がずれている・事務所以外で打刻が必要などの場合は、理由を書いて打刻してください。範囲外の印が付き、管理者が確認します。"];
               }
