@@ -169,6 +169,18 @@ http://localhost:8000/index.html?emu=1 で開く。Emulator UI（http://127.0.0.
 | `punch_sites` / `名古屋` | `lat` = 35.126869・`lng` = 136.929306・`radiusM` = 100（数値） |
 
 `punchType` が無い・`none` の人には打刻バーが出ない（今までどおり）。
+
+### 3-2. シフト（S-1）を確かめるとき（Auth もエミュレータ）
+
+テスト用でない役（調査員2人・優先する人・管理者）が要るので、Auth もエミュレータにする。
+
+```powershell
+firebase emulators:start --only auth,firestore --project housemarket-map
+node scripts/seed-shift-emu.mjs     # 役・号車・見本の登録を入れる（エミュレータの全データを消してから）
+```
+
+→ http://localhost:8000/index.html?emu=1&authEmu=1 ／ http://localhost:8000/admin.html?emu=1&authEmu=1
+（パスワードはスクリプトの表示どおり。Auth エミュレータのトークンは本番の zenrin で通らないので、index.html の地図は出ない）
 ルールの権限は `node scripts/verify-t1-punch.mjs`（エミュレータ起動中）で通しで確かめられる。
 
 ---

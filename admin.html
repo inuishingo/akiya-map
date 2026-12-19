@@ -493,6 +493,7 @@
         // 自店は initMap より前に確定させる。初期中心の拠点駅分岐は mapOptions 段階で myBranch を読むため、
         // ここが initMap の後ろだと ZMALoader のコールバックが先に走り、京都アカウントでも名古屋駅で開く。
         await loadMyBranch(user.email);   // 初期中心の拠点駅分岐＋listenPins の絞り込みに使う
+        shShowButton();   // シフト（S-1）：シフトを使う店（今は名古屋）の管理者だけ。自店が決まってから出す
         initMap();
         // 表示名・担当者色マップ（どちらも displayNames 由来）を先に構築してから購読開始
         await buildStaffNames();
@@ -505,6 +506,8 @@
       } else {
         document.getElementById("loginScreen").style.display = "flex";
         document.getElementById("adminScreen").style.display = "none";
+        // ログイン中…のまま残ると、開き直さずに次の人がログインできない（前からの不具合・2026-12 修正）
+        { const lb = document.getElementById("loginBtn"); if (lb) { lb.disabled = false; lb.textContent = "ログイン"; } }
         // 共有端末で担当が入れ替わったとき、前の人の操作が取消対象に残らないよう捨てる。
         gridUndoStack = [];
         setGridEditMode(false);
@@ -5302,6 +5305,501 @@
     };
     window.attFixNoBreak = () => attFixWrite("noBreak", {}, "休憩なし");
 
+    // ===== シフト（S-1・2026-12）— 管理者専用 =====
+    //   紙のシフト表（月曜始まり・日付×号車）を置き換える。社有車の予約表も兼ねる。
+    //   代理の登録・変更・取消（日付の制限なし・理由なし）／号車の設定（追加・停止期間・優先する人・使用終了）／
+    //   受付しない日／A3横1枚の印刷。テスト用アカウントの登録は表と印刷に出さない（件数だけ出す）。
+    //   二重予約を止める本体は firestore.rules。ここも index.html と同じく、本体と札をトランザクションで一緒に書く。
+    //   シフトを使う店は SHIFT_BRANCHES だけ（京都の管理画面にはボタンを出さない。オーナーの拠点切替も今は名古屋だけ）。
+    const SHIFT_BRANCHES = ["名古屋"];
+    const SH_TIMEOUT_MS = 15000;
+
+    // ── ここから S-1 シフト 管理 純ロジック（scripts/verify-s1-shift.mjs が抜き出して確かめる。外の変数を使わない）──
+    const SH_WD = ["月", "火", "水", "木", "金", "土", "日"];
+    function shAddDays(ymd, n) {
+      return new Date(Date.parse(ymd + "T00:00:00Z") + n * 86400000).toISOString().slice(0, 10);
+    }
+    // 月曜始まりの週の並び（その月を含む週だけ）。[[月…日の7日], …]
+    function shWeeks(ym) {
+      const first = ym + "-01";
+      const wd = (new Date(first + "T00:00:00Z").getUTCDay() + 6) % 7;   // 月=0 … 日=6
+      let d = shAddDays(first, -wd);
+      const weeks = [];
+      while (d.slice(0, 7) <= ym) {
+        const w = [];
+        for (let i = 0; i < 7; i++) { w.push(d); d = shAddDays(d, 1); }
+        weeks.push(w);
+      }
+      return weeks;
+    }
+    // 停止期間 [{from, to, memo}] を日付の列にする（ルールは期間を順に調べられないので、これを一緒に保存する）
+    function shExpandStops(stops) {
+      const set = new Set();
+      for (const s of stops || []) {
+        if (!s || !/^\d{4}-\d{2}-\d{2}$/.test(s.from || "") || !/^\d{4}-\d{2}-\d{2}$/.test(s.to || "") || s.from > s.to) continue;
+        let d = s.from;
+        for (let i = 0; i < 370 && d <= s.to; i++) { set.add(d); d = shAddDays(d, 1); }
+      }
+      return [...set].sort();
+    }
+    function shCars(cfg) {
+      return Object.entries((cfg && cfg.cars) || {})
+        .map(([id, c]) => ({ id, label: (c && c.label) || (id + "号車"), order: Number(c && c.order) || 0,
+          preferred: (c && c.preferred) || null, retired: !!(c && c.retired === true), retiredAt: (c && c.retiredAt) || "",
+          stops: (c && Array.isArray(c.stops)) ? c.stops : [], stopDays: (c && Array.isArray(c.stopDays)) ? c.stopDays : [] }))
+        .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id, "ja", { numeric: true }));
+    }
+    // テスト用アカウント（勤怠の attIsTestAccount と同じ判定）
+    function shIsTest(email, name) {
+      return /test/i.test(String(email || "").split("@")[0]) || /^テスト/.test(String(name || "").trim());
+    }
+    // 先の登録（today 以降）の警告：使用終了の車・停止日・受付しない日・設定に無い車
+    function shWarnings(cfg, shifts, today, nameOf) {
+      const cars = new Map(shCars(cfg).map(c => [c.id, c]));
+      const closed = new Set((cfg && cfg.closedDays) || []);
+      const out = [];
+      const md = d => Number(d.slice(5, 7)) + "/" + Number(d.slice(8, 10));
+      for (const s of shifts.filter(x => x.date >= today).sort((a, b) => a.date.localeCompare(b.date))) {
+        const who = `${md(s.date)} ${nameOf(s.email)}`;
+        if (s.car) {
+          const c = cars.get(s.car);
+          if (!c) out.push(`設定に無い号車（${s.car}）の登録があります：${who}`);
+          else if (c.retired) out.push(`使用終了の${c.label}に登録があります：${who}`);
+          else if (c.stopDays.includes(s.date)) out.push(`停止中の${c.label}に登録があります：${who}`);
+        }
+        if (closed.has(s.date)) out.push(`受付しない日に登録があります：${who}`);
+      }
+      return out;
+    }
+    // 印刷の文字の大きさ（pt）。1マスの高さ（mm）と、いちばん行の多いマスの行数から、はみ出さない大きさにする
+    function shPrintFontPt(cellMm, maxLines) {
+      const pt = (cellMm * 2.835) / (Math.max(maxLines, 1) * 1.3);
+      return Math.max(5, Math.min(9, Math.floor(pt * 10) / 10));
+    }
+    // ── ここまで S-1 シフト 管理 純ロジック
+
+    let shCfg = null, shMonthShifts = [], shFuture = [], shDn = new Map(), shBranch = "名古屋", shMonthYm = "";
+    let shBusy = false, shGen = 0, shEditing = null, shCarsDraft = null;
+    function shMyEmail() { return String((auth.currentUser && auth.currentUser.email) || "").toLowerCase(); }
+    function shToday() { return attYmd(Date.now()); }
+    function shName(email) {
+      const d = shDn.get(email);
+      return (d && d.name ? String(d.name).trim().replace(/[\s　]+/g, " ") : "") || email;
+    }
+    function shPeople(mode) {
+      // 新しい代理登録の相手：自店の打刻区分が mode の人（テスト用は出さない）。名簿の order 順
+      return [...shDn.entries()]
+        .filter(([e, d]) => attDnBranch(e, d) === shBranch && d.punchType === mode && !shIsTest(e, d.name))
+        .sort((a, b) => (Number(a[1].order) || 999) - (Number(b[1].order) || 999) || a[0].localeCompare(b[0]))
+        .map(([e]) => e);
+    }
+    function shHM(s) { return String(s || "").replace(/^0(\d)/, "$1"); }
+    function shTimeOptions(sel) {
+      const out = [];
+      for (let m = 6 * 60; m <= 22 * 60; m += 15) out.push(String(Math.floor(m / 60)).padStart(2, "0") + ":" + String(m % 60).padStart(2, "0"));
+      if (sel && !out.includes(sel)) { out.push(sel); out.sort(); }
+      return out.map(t => `<option value="${t}"${t === sel ? " selected" : ""}>${shHM(t)}</option>`).join("");
+    }
+    function shShowButton() {
+      const b = document.getElementById("shiftBtn");
+      if (b) b.style.display = (isAdminUser && SHIFT_BRANCHES.includes(myBranch)) ? "" : "none";
+    }
+
+    window.openShift = () => {
+      if (!isAdminUser || !SHIFT_BRANCHES.includes(myBranch)) return;
+      const sel = document.getElementById("shBranch");
+      if (!sel.dataset.init) {
+        sel.dataset.init = "1";
+        // オーナーは拠点を切り替えられるが、選べるのはシフトを使う店だけ（今は名古屋だけ）
+        const list = attIsOwner() ? SHIFT_BRANCHES : [myBranch];
+        sel.innerHTML = list.map(b => `<option value="${escAttr(b)}">${escAttr(b)}</option>`).join("");
+        sel.value = myBranch;
+      }
+      sel.disabled = !attIsOwner() || SHIFT_BRANCHES.length < 2;
+      const m = document.getElementById("shMonth");
+      if (!m.value) m.value = shToday().slice(0, 7);
+      document.getElementById("shiftModal").style.display = "flex";
+      loadShiftAdmin();
+    };
+    window.closeShift = () => { document.getElementById("shiftModal").style.display = "none"; };
+    window.shMoveMonth = (n) => {
+      const m = document.getElementById("shMonth");
+      const ym = m.value || shToday().slice(0, 7);
+      const t = Number(ym.slice(0, 4)) * 12 + Number(ym.slice(5, 7)) - 1 + n;
+      m.value = Math.floor(t / 12) + "-" + String(t % 12 + 1).padStart(2, "0");
+      loadShiftAdmin();
+    };
+
+    window.loadShiftAdmin = async () => {
+      const gen = ++shGen;
+      shBranch = document.getElementById("shBranch").value || myBranch;
+      shMonthYm = document.getElementById("shMonth").value || shToday().slice(0, 7);
+      const weeks = shWeeks(shMonthYm);
+      document.getElementById("shGrid").innerHTML = `<div class="sh-empty">読み込み中…</div>`;
+      try {
+        const [cs, ms, fs, dn] = await Promise.all([
+          getDoc(doc(db, "shift_config", shBranch)),
+          getDocs(query(collection(db, "shifts"), where("branch", "==", shBranch),
+            where("date", ">=", weeks[0][0]), where("date", "<=", weeks[weeks.length - 1][6]))),
+          getDocs(query(collection(db, "shifts"), where("branch", "==", shBranch), where("date", ">=", shToday()))),
+          getDocs(collection(db, "displayNames")),
+        ]);
+        if (gen !== shGen) return;
+        shCfg = cs.exists() ? cs.data() : null;
+        shMonthShifts = ms.docs.map(d => d.data());
+        shFuture = fs.docs.map(d => d.data());
+        shDn = new Map(dn.docs.map(d => [d.id, d.data()]));
+      } catch (e) {
+        if (gen !== shGen) return;
+        console.error("シフトの読み込み", e);
+        document.getElementById("shGrid").innerHTML = `<div class="sh-empty">読み込めませんでした（${escAttr(e.code || e.message || "")}）</div>`;
+        return;
+      }
+      renderShiftAdmin();
+      if (shEditing && document.getElementById("shEditModal").style.display === "flex") renderShEdit();
+    };
+
+    // 月表の1マスの中身（画面・印刷で共用）。印刷はボタンを出さない
+    function shCellHtml(date, forPrint) {
+      const inMonth = date.slice(0, 7) === shMonthYm;
+      if (!inMonth) return { html: "", lines: 0 };
+      const closed = ((shCfg && shCfg.closedDays) || []).includes(date);
+      const day = shMonthShifts.filter(s => s.date === date && !shIsTest(s.email, (shDn.get(s.email) || {}).name));
+      const lines = [];
+      const head = `<div class="sh-date"><b>${Number(date.slice(8, 10))}</b>${closed ? `<span class="sh-closed">受付なし</span>` : ""}`
+        + (forPrint ? "" : `<button class="sh-mini" onclick="shToggleClosed('${date}')">${closed ? "受付再開" : "受付停止"}</button>`) + `</div>`;
+      for (const c of shCars(shCfg)) {
+        const s = day.find(x => x.car === c.id);
+        if (c.retired && !s) continue;   // 使用終了の車は、登録が残っている日だけ出す（過去の表に残す）
+        const stopped = c.stopDays.includes(date);
+        let body;
+        if (s) body = `${escAttr(shName(s.email))} ${shHM(s.start)}〜${shHM(s.end)}`;
+        else if (stopped) body = `<span class="sh-stop">停止</span>`;
+        else body = `<span class="sh-free">―</span>`;
+        const click = forPrint ? "" : ` onclick="shOpenEdit('${date}','${escAttr(c.id)}')"`;
+        lines.push(`<div class="sh-line${s ? "" : " sh-vacant"}"${click}><span class="sh-car">${escAttr(c.label)}</span> ${body}</div>`);
+      }
+      // 直行の人は号車の行の下に別の行で出す
+      const direct = day.filter(s => !s.car).sort((a, b) => a.start.localeCompare(b.start));
+      for (const s of direct) {
+        const click = forPrint ? "" : ` onclick="shOpenEdit('${date}','',${JSON.stringify(s.email).replace(/"/g, "&quot;")})"`;
+        lines.push(`<div class="sh-line sh-direct"${click}><span class="sh-car">直行</span> ${escAttr(shName(s.email))} ${shHM(s.start)}〜${shHM(s.end)}</div>`);
+      }
+      // 設定に無い号車の登録（念のため）
+      const known = new Set(shCars(shCfg).map(c => c.id));
+      for (const s of day.filter(x => x.car && !known.has(x.car))) {
+        const click = forPrint ? "" : ` onclick="shOpenEdit('${date}','${escAttr(s.car)}')"`;
+        lines.push(`<div class="sh-line"${click}><span class="sh-car">${escAttr(s.car)}号車</span> ${escAttr(shName(s.email))} ${shHM(s.start)}〜${shHM(s.end)}</div>`);
+      }
+      if (!forPrint) lines.push(`<div class="sh-line sh-add" onclick="shOpenEdit('${date}','')">＋直行</div>`);
+      return { html: head + lines.join(""), lines: lines.length + 1 };
+    }
+
+    function shTableHtml(forPrint, cellMm) {
+      const weeks = shWeeks(shMonthYm);
+      const cells = weeks.map(w => w.map(d => shCellHtml(d, forPrint)));
+      const maxLines = Math.max(...cells.flat().map(c => c.lines));
+      const fontPt = forPrint ? shPrintFontPt(cellMm, maxLines) : null;
+      const style = forPrint ? ` style="font-size:${fontPt}pt"` : "";
+      const head = `<tr>${SH_WD.map((w, i) => `<th class="${i === 5 ? "sat" : i === 6 ? "sun" : ""}">${w}</th>`).join("")}</tr>`;
+      const body = cells.map(w => `<tr>${w.map((c, i) =>
+        `<td class="${i === 5 ? "sat" : i === 6 ? "sun" : ""}${c.html ? "" : " out"}"${forPrint ? ` style="height:${cellMm}mm"` : ""}>${c.html}</td>`).join("")}</tr>`).join("");
+      return `<table class="${forPrint ? "shp-table" : "sh-table"}"${style}><thead>${head}</thead><tbody>${body}</tbody></table>`;
+    }
+
+    function renderShiftAdmin() {
+      const grid = document.getElementById("shGrid");
+      const warn = document.getElementById("shWarn");
+      const meta = document.getElementById("shMeta");
+      if (!shCfg) {
+        grid.innerHTML = `<div class="sh-empty">${escAttr(shBranch)}店のシフト設定（shift_config）がありません。</div>`;
+        warn.style.display = "none"; meta.textContent = "";
+        return;
+      }
+      grid.innerHTML = shTableHtml(false);
+      const tests = shMonthShifts.filter(s => s.date.slice(0, 7) === shMonthYm && shIsTest(s.email, (shDn.get(s.email) || {}).name)).length;
+      meta.textContent = `受付開始 ${shCfg.openFrom}` + (tests ? `｜テスト用の登録 ${tests}件（表・印刷には出していません。その車は埋まっています）` : "");
+      const w = shWarnings(shCfg, shFuture, shToday(), shName);
+      warn.innerHTML = w.length ? `<b>⚠ 確認が要る先の登録（${w.length}件）</b><br>` + w.map(escAttr).join("<br>") : "";
+      warn.style.display = w.length ? "" : "none";
+    }
+
+    // ── 代理の登録・変更・取消 ──
+    //   car：号車の行から開いたときはその号車、直行の行・「＋直行」からは ''。email：直行の行から開いたときの人
+    window.shOpenEdit = (date, car, email) => {
+      if (shBusy) return;
+      let entry = null;
+      if (email) entry = shMonthShifts.find(s => s.date === date && s.email === email) || null;
+      else if (car) entry = shMonthShifts.find(s => s.date === date && s.car === car) || null;
+      shEditing = { date, car: car || null, entry };
+      document.getElementById("shEditModal").style.display = "flex";
+      renderShEdit();
+    };
+    window.closeShEdit = () => { if (shBusy) return; document.getElementById("shEditModal").style.display = "none"; shEditing = null; };
+
+    function renderShEdit() {
+      const E = shEditing;
+      if (!E) return;
+      const box = document.getElementById("shEditBody");
+      const e = E.entry;
+      const md = `${Number(E.date.slice(5, 7))}/${Number(E.date.slice(8, 10))}（${SH_WD[(new Date(E.date + "T00:00:00Z").getUTCDay() + 6) % 7]}）`;
+      const mode = e ? e.mode : (E.car ? "office" : "direct");
+      const busy = shBusy ? " disabled" : "";
+      const rows = [`<div class="sh-edit-row"><span>日付</span><b>${md}</b></div>`];
+      if (e) {
+        const dn = shDn.get(e.email) || {};
+        const pt = dn.punchType || "none";
+        rows.push(`<div class="sh-edit-row"><span>人</span><b>${escAttr(shName(e.email))}</b>`
+          + (pt !== e.mode ? `<span class="sh-note">（今の打刻区分：${escAttr(pt)}）</span>` : "") + `</div>`);
+      } else {
+        const taken = new Set(shMonthShifts.filter(s => s.date === E.date).map(s => s.email));
+        const people = shPeople(mode).filter(p => !taken.has(p));
+        rows.push(`<div class="sh-edit-row"><span>人</span>` + (people.length
+          ? `<select id="shEditPerson"><option value="" selected>選んでください</option>${people.map(p => `<option value="${escAttr(p)}">${escAttr(shName(p))}</option>`).join("")}</select>`
+          : `<b class="sh-note">登録できる${mode === "direct" ? "直行" : "事務所"}の人がいません</b>`) + `</div>`);
+      }
+      if (mode === "office") {
+        const takenCars = new Set(shMonthShifts.filter(s => s.date === E.date && s.car && !(e && s.email === e.email)).map(s => s.car));
+        const cur = e ? e.car : E.car;
+        const cars = shCars(shCfg).filter(c => c.id === cur || (!c.retired && !takenCars.has(c.id)));
+        rows.push(`<div class="sh-edit-row"><span>号車</span><select id="shEditCar">${cars.map(c =>
+          `<option value="${escAttr(c.id)}"${c.id === cur ? " selected" : ""}>${escAttr(c.label)}${c.stopDays.includes(E.date) ? "（この日は停止中）" : ""}${c.retired ? "（使用終了）" : ""}</option>`).join("")}</select></div>`);
+      } else {
+        rows.push(`<div class="sh-edit-row"><span>号車</span><b>直行（号車なし）</b></div>`);
+      }
+      const st = e ? e.start : "09:00", en = e ? e.end : "15:00";
+      rows.push(`<div class="sh-edit-row"><span>時間</span><select id="shEditStart">${shTimeOptions(st)}</select>〜<select id="shEditEnd">${shTimeOptions(en)}</select></div>`);
+      if (((shCfg && shCfg.closedDays) || []).includes(E.date)) rows.push(`<div class="sh-note">この日は「受付しない日」です（管理者の代理登録はできます）</div>`);
+      const btns = [];
+      if (e) btns.push(`<button class="kouzu-cancel sh-danger" onclick="shDeleteEntry()"${busy}>取り消す</button>`);
+      const canSave = !!e || shPeople(mode).some(p => !shMonthShifts.some(s => s.date === E.date && s.email === p));
+      if (canSave) btns.push(`<button class="kouzu-save" onclick="shSaveEntry()"${busy}>${e ? "変更する" : "登録する"}</button>`);
+      btns.push(`<button class="kouzu-cancel" onclick="closeShEdit()"${busy}>閉じる</button>`);
+      box.innerHTML = rows.join("") + (shBusy ? `<div class="sh-note">送信中…</div>` : "") + `<div class="kouzu-modal-actions">${btns.join("")}</div>`;
+    }
+
+    window.shSaveEntry = () => {
+      const E = shEditing;
+      if (!E) return;
+      const e = E.entry;
+      const email = e ? e.email : (document.getElementById("shEditPerson") || {}).value;
+      if (!email) { showToast("人を選んでください", "warn"); return; }
+      const mode = e ? e.mode : ((shDn.get(email) || {}).punchType);
+      if (mode !== "office" && mode !== "direct") { showToast("この人は打刻区分が office／direct ではありません", "error"); return; }
+      const car = mode === "office" ? ((document.getElementById("shEditCar") || {}).value || "") : null;
+      if (mode === "office" && !car) { showToast("号車を選んでください", "warn"); return; }
+      const start = document.getElementById("shEditStart").value, end = document.getElementById("shEditEnd").value;
+      if (!(start < end)) { showToast("終わりの時刻は始まりより後にしてください", "warn"); return; }
+      shCommit("save", { date: E.date, email, mode, car, start, end });
+    };
+    window.shDeleteEntry = () => {
+      const E = shEditing;
+      if (!E || !E.entry) return;
+      if (!confirm(`${shName(E.entry.email)} さんの ${E.date} の登録を取り消します。よろしいですか？`)) return;
+      shCommit("delete", { date: E.date, email: E.entry.email });
+    };
+
+    // 本体と札をトランザクションで一緒に書く（index.html の shiftCommit と同じ形。by は管理者のメール）
+    async function shCommit(action, a) {
+      if (shBusy) return;
+      const isDel = action === "delete";
+      const failMsg = isDel ? "取り消せていません" : "登録できていません";
+      if (!navigator.onLine) { showToast(`${failMsg}（通信がありません）`, "error"); return; }
+      const branch = shBranch, by = shMyEmail();
+      const shRef = doc(db, "shifts", `${a.date}_${a.email}`);
+      let aborted = false, timer = null, wasNew = false;
+      shBusy = true;
+      renderShEdit();
+      const work = runTransaction(db, async tx => {
+        const cur = await tx.get(shRef);
+        const old = cur.exists() ? cur.data() : null;
+        wasNew = !old;
+        const newSlot = (!isDel && a.car && (!old || old.car !== a.car)) ? doc(db, "shift_slots", `${branch}_${a.date}_${a.car}`) : null;
+        if (newSlot) {
+          const s = await tx.get(newSlot);
+          if (s.exists()) throw Object.assign(new Error("taken"), { code: "shift/taken" });
+        }
+        if (aborted) throw Object.assign(new Error("aborted"), { code: "shift/aborted" });
+        if (isDel) {
+          if (!old) return;
+          tx.delete(shRef);
+          if (old.car) tx.delete(doc(db, "shift_slots", `${old.branch}_${old.date}_${old.car}`));
+          return;
+        }
+        const mode = old ? old.mode : a.mode;   // 変更では区分を変えない（ルールも同じ）
+        tx.set(shRef, { branch, date: a.date, email: a.email, mode, car: mode === "direct" ? null : a.car,
+          start: a.start, end: a.end, by, updatedAt: serverTimestamp() });
+        if (newSlot) tx.set(newSlot, { branch, date: a.date, car: a.car, email: a.email });
+        if (old && old.car && old.car !== a.car) tx.delete(doc(db, "shift_slots", `${old.branch}_${old.date}_${old.car}`));
+      });
+      const timeout = new Promise((_, rej) => {
+        timer = setTimeout(() => { aborted = true; rej(Object.assign(new Error("timeout"), { code: "shift/timeout" })); }, SH_TIMEOUT_MS);
+      });
+      try {
+        await Promise.race([work, timeout]);
+        showToast(isDel ? "取り消しました" : (wasNew ? "登録しました" : "変更しました"), "ok");
+        shBusy = false;
+        closeShEdit();
+      } catch (e) {
+        shBusy = false;
+        const code = (e && e.code) || "";
+        console.warn("シフトの書き込み", code, e);
+        if (code === "shift/taken") showToast("先に登録されました（その号車はもう埋まっています）", "error", 4000);
+        else if (code === "shift/timeout" || code === "unavailable" || code === "shift/aborted" || !navigator.onLine) showToast(`${failMsg}（通信を確かめてください）`, "error", 4000);
+        else if (code === "permission-denied") showToast(`${failMsg}（権限・条件に合いません）`, "error", 4000);
+        else showToast(`${failMsg}（${code || "エラー"}）`, "error", 4000);
+        renderShEdit();
+      } finally {
+        clearTimeout(timer);
+      }
+      work.catch(() => {});
+      loadShiftAdmin();
+    }
+
+    // ── 設定の書き込み（受付しない日・号車）。ほかの管理者の変更を消さないよう、読み直してから自分の項目だけ変える ──
+    async function shWriteConfig(mutate, okMsg) {
+      if (shBusy) return false;
+      shBusy = true;
+      try {
+        await runTransaction(db, async tx => {
+          const ref = doc(db, "shift_config", shBranch);
+          const cur = await tx.get(ref);
+          if (!cur.exists()) throw Object.assign(new Error("no config"), { code: "shift/noconfig" });
+          const d = cur.data();
+          const next = { openFrom: d.openFrom, closedDays: (d.closedDays || []).slice(), cars: JSON.parse(JSON.stringify(d.cars || {})) };
+          mutate(next);
+          next.updatedBy = shMyEmail();
+          next.updatedAt = serverTimestamp();
+          tx.set(ref, next);
+        });
+        showToast(okMsg, "ok");
+        return true;
+      } catch (e) {
+        console.error("シフト設定の保存", e);
+        showToast(`保存できませんでした（${e.code || e.message || ""}）`, "error", 4000);
+        return false;
+      } finally {
+        shBusy = false;
+        loadShiftAdmin();
+      }
+    }
+    window.shToggleClosed = (date) => {
+      const closed = ((shCfg && shCfg.closedDays) || []).includes(date);
+      const md = `${Number(date.slice(5, 7))}/${Number(date.slice(8, 10))}`;
+      const n = shMonthShifts.filter(s => s.date === date).length;
+      if (!confirm(closed ? `${md} の受付を再開します。よろしいですか？`
+        : `${md} を「受付しない日」にします（調査員はこの日を登録・変更できなくなります）。` + (n ? `\nこの日には既に ${n}件の登録があります（消しません）。` : "") + "\nよろしいですか？")) return;
+      shWriteConfig(c => {
+        const s = new Set(c.closedDays);
+        if (closed) s.delete(date); else s.add(date);
+        c.closedDays = [...s].sort();
+      }, closed ? "受付を再開しました" : "受付しない日にしました");
+    };
+
+    // ── 号車の設定（追加・停止期間・優先する人・使用終了）──
+    window.openShCars = () => {
+      if (!shCfg) return;
+      shCarsDraft = shCars(shCfg).map(c => ({ ...c, stops: c.stops.map(s => ({ ...s })) }));
+      document.getElementById("shCarsModal").style.display = "flex";
+      renderShCars();
+    };
+    window.closeShCars = () => { document.getElementById("shCarsModal").style.display = "none"; shCarsDraft = null; };
+    function shCarsReadInputs() {
+      // 入力中の値を下書きに戻す（描き直しで消えないように）
+      shCarsDraft.forEach((c, i) => {
+        const g = id => document.getElementById(`shc_${id}_${i}`);
+        if (g("label")) c.label = g("label").value.trim() || (c.id + "号車");
+        if (g("order")) c.order = Number(g("order").value) || 0;
+        if (g("pref")) c.preferred = g("pref").value || null;
+        if (g("ret")) c.retired = g("ret").checked;
+      });
+    }
+    function renderShCars() {
+      const office = shPeople("office");
+      const body = shCarsDraft.map((c, i) => {
+        const pref = [`<option value="">なし</option>`].concat(
+          [...new Set(office.concat(c.preferred ? [c.preferred] : []))].map(e => `<option value="${escAttr(e)}"${e === c.preferred ? " selected" : ""}>${escAttr(shName(e))}</option>`)).join("");
+        const stops = c.stops.map((s, j) => `<div class="sh-stop-row">${escAttr(s.from)}〜${escAttr(s.to)} ${escAttr(s.memo || "")}
+          <button class="sh-mini" onclick="shCarsDelStop(${i},${j})">削除</button></div>`).join("") || `<div class="sh-note">停止期間なし</div>`;
+        return `<tr class="${c.retired ? "sh-retired" : ""}">
+          <td><b>${escAttr(c.id)}</b></td>
+          <td><input id="shc_label_${i}" value="${escAttr(c.label)}" size="8"></td>
+          <td><input id="shc_order_${i}" type="number" value="${c.order}" style="width:52px"></td>
+          <td><select id="shc_pref_${i}">${pref}</select></td>
+          <td>${stops}<div class="sh-stop-add"><input type="date" id="shc_from_${i}"> 〜 <input type="date" id="shc_to_${i}">
+            <input id="shc_memo_${i}" placeholder="車検など" size="8"> <button class="sh-mini" onclick="shCarsAddStop(${i})">停止期間を追加</button></div></td>
+          <td><label><input type="checkbox" id="shc_ret_${i}"${c.retired ? " checked" : ""}> 使用終了</label>${c.retiredAt ? `<div class="sh-note">${escAttr(c.retiredAt)}〜</div>` : ""}</td>
+        </tr>`;
+      }).join("");
+      document.getElementById("shCarsBody").innerHTML = body;
+    }
+    window.shCarsAddStop = (i) => {
+      shCarsReadInputs();
+      const from = document.getElementById(`shc_from_${i}`).value, to = document.getElementById(`shc_to_${i}`).value;
+      const memo = document.getElementById(`shc_memo_${i}`).value.trim().slice(0, 40);
+      if (!from || !to || from > to) { showToast("停止期間の始まりと終わりを入れてください", "warn"); return; }
+      if (shExpandStops([{ from, to }]).length > 366) { showToast("停止期間は1年以内にしてください", "warn"); return; }
+      shCarsDraft[i].stops.push({ from, to, memo });
+      shCarsDraft[i].stops.sort((a, b) => a.from.localeCompare(b.from));
+      renderShCars();
+    };
+    window.shCarsDelStop = (i, j) => { shCarsReadInputs(); shCarsDraft[i].stops.splice(j, 1); renderShCars(); };
+    window.shCarsAdd = () => {
+      shCarsReadInputs();
+      const id = document.getElementById("shCarNewId").value.trim().normalize("NFKC");
+      if (!/^[0-9A-Za-z]{1,4}$/.test(id)) { showToast("号車の番号は半角の英数字4文字までで入れてください", "warn"); return; }
+      if (shCarsDraft.some(c => c.id === id)) { showToast("その号車はもうあります", "warn"); return; }
+      const order = Math.max(0, ...shCarsDraft.map(c => c.order)) + 1;
+      shCarsDraft.push({ id, label: id + "号車", order, preferred: null, retired: false, retiredAt: "", stops: [], stopDays: [] });
+      document.getElementById("shCarNewId").value = "";
+      renderShCars();
+    };
+    window.shCarsSave = async () => {
+      shCarsReadInputs();
+      const today = shToday();
+      const before = new Map(shCars(shCfg).map(c => [c.id, c]));
+      const cars = {};
+      for (const c of shCarsDraft) {
+        const was = before.get(c.id);
+        cars[c.id] = {
+          label: c.label, order: c.order, preferred: c.preferred || null,
+          retired: !!c.retired,
+          retiredAt: c.retired ? ((was && was.retired && was.retiredAt) || today) : "",
+          stops: c.stops.map(s => ({ from: s.from, to: s.to, memo: s.memo || "" })),
+          stopDays: shExpandStops(c.stops),
+        };
+      }
+      const ok = await shWriteConfig(cfg => { cfg.cars = cars; }, "号車の設定を保存しました");
+      if (ok) {
+        closeShCars();
+        // 保存したあとの警告（使用終了・停止期間にかかる先の登録）は、表の上の「確認が要る先の登録」に出る
+      }
+    };
+
+    // ── 印刷（A3横1枚）──
+    const SH_PRINT_PAGE_MM = { w: 420, h: 297, margin: 7 };
+    window.printShift = () => {
+      if (!shCfg) return;
+      const weeks = shWeeks(shMonthYm).length;
+      // タイトル 12mm・曜日の行 7mm・余裕 6mm（ブラウザの丸めで2枚目に溢れないように）
+      const usable = SH_PRINT_PAGE_MM.h - SH_PRINT_PAGE_MM.margin * 2 - 12 - 7 - 6;
+      const cellMm = Math.floor((usable / weeks) * 10) / 10;
+      const [y, m] = shMonthYm.split("-");
+      document.getElementById("shPrint").innerHTML =
+        `<div class="shp-title">${y}年${Number(m)}月 シフト（${escAttr(shBranch)}店）<span class="shp-sub">印刷 ${shToday()}</span></div>` + shTableHtml(true, cellMm);
+      let st = document.getElementById("shPrintPage");
+      if (!st) { st = document.createElement("style"); st.id = "shPrintPage"; document.head.appendChild(st); }
+      st.textContent = `@page { size: A3 landscape; margin: ${SH_PRINT_PAGE_MM.margin}mm; }`;
+      document.body.classList.add("sh-printing");
+      const done = () => {
+        document.body.classList.remove("sh-printing");
+        st.textContent = "";
+        window.removeEventListener("afterprint", done);
+      };
+      window.addEventListener("afterprint", done);
+      window.print();
+    };
+
     // ===== アカウント管理（U-1 / U-2）— 管理者専用 =====
     // U-1：一覧・無効化・再有効化。U-2：調査員の新規作成・パスワード再発行。
     // 削除・admins付け外し・管理者の発行・氏名/拠点の編集はしない。
@@ -6435,6 +6933,59 @@
     /* アカウント管理（U-1）。モーダル外枠は .kouzu-modal 系を流用し、固有部分だけ定義する */
     .acct-btn { border-color:#64748b; color:#cbd5e1; }
     .acct-modal-box { width:min(960px,100%); max-height:calc(100vh - 32px); }
+    /* シフト（S-1） */
+    .sh-modal-box { width:min(1400px,100%); max-height:calc(100vh - 32px); }
+    .sh-sub-modal { z-index:9999; }
+    .sh-cars-box { width:min(1100px,100%); }
+    .sh-mini { font-size:11px; padding:2px 8px; border:1px solid #cbd5e1; border-radius:6px; background:#fff; color:#1e293b; cursor:pointer; }
+    .sh-print-btn { margin-left:0; }
+    .sh-warn { background:#fef3c7; color:#92400e; padding:6px 8px; border-radius:6px; max-height:120px; overflow:auto; }
+    .sh-empty { padding:24px; text-align:center; color:#64748b; font-size:13px; }
+    .sh-table { width:100%; border-collapse:collapse; table-layout:fixed; font-size:12px; color:#1e293b; }
+    .sh-table th { position:sticky; top:0; background:#f8fafc; border:1px solid #e2e8f0; padding:4px; font-weight:700; color:#475569; }
+    .sh-table th.sat, .shp-table th.sat { color:#1d4ed8; }
+    .sh-table th.sun, .shp-table th.sun { color:#b91c1c; }
+    .sh-table td { border:1px solid #e2e8f0; vertical-align:top; padding:3px 4px; height:120px; }
+    .sh-table td.out { background:#f8fafc; }
+    .sh-date { display:flex; align-items:center; gap:6px; margin-bottom:2px; }
+    .sh-date .sh-mini { margin-left:auto; font-size:10px; padding:0 6px; }
+    .sh-closed { font-size:10px; font-weight:700; color:#b91c1c; border:1px solid #fca5a5; border-radius:4px; padding:0 4px; }
+    .sh-line { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; cursor:pointer; line-height:1.45; }
+    .sh-line:hover { background:#e0f2fe; }
+    .sh-line.sh-vacant { color:#94a3b8; }
+    .sh-car { display:inline-block; min-width:3.2em; font-weight:700; color:#0e7490; }
+    .sh-direct .sh-car { color:#7c3aed; }
+    .sh-add { color:#64748b; font-size:11px; }
+    .sh-stop { color:#b45309; font-weight:700; }
+    .sh-free { color:#cbd5e1; }
+    .sh-edit-row { display:flex; align-items:center; gap:8px; font-size:13px; margin:4px 0; }
+    .sh-edit-row > span:first-child { flex:0 0 40px; color:#64748b; }
+    .sh-edit-row select { font-size:13px; padding:3px 6px; }
+    .sh-note { font-size:11px; color:#92400e; }
+    .sh-danger { color:#b91c1c; border-color:#fca5a5; margin-right:auto; }
+    .sh-cars-table td { white-space:normal; vertical-align:top; }
+    .sh-cars-table tr.sh-retired td { background:#f1f5f9; color:#64748b; }
+    .sh-stop-row { font-size:12px; }
+    .sh-stop-add { margin-top:4px; font-size:11px; }
+    .sh-stop-add input { font-size:11px; }
+    #shPrint { display:none; }
+    .shp-title { font-size:14pt; font-weight:700; height:10mm; margin-bottom:2mm; display:flex; align-items:flex-end; gap:6mm; }
+    .shp-sub { font-size:8pt; font-weight:400; color:#555; }
+    .shp-table { width:100%; border-collapse:collapse; table-layout:fixed; color:#000; }
+    .shp-table th { height:6mm; border:0.3mm solid #000; font-size:9pt; background:#eee; padding:0; }
+    .shp-table td { border:0.3mm solid #000; vertical-align:top; padding:0.6mm 1mm; overflow:hidden; }
+    .shp-table td.out { background:#f4f4f4; }
+    .shp-table .sh-line { line-height:1.3; cursor:default; }
+    .shp-table .sh-car { color:#000; }
+    .shp-table .sh-free { color:#999; }
+    .shp-table .sh-stop { color:#000; }
+    .shp-table .sh-closed { color:#000; border-color:#000; }
+    @media print {
+      body.sh-printing > *:not(#shPrint) { display:none !important; }
+      body.sh-printing #shPrint { display:block !important; }
+      body.sh-printing { background:#fff !important; }
+      body.sh-printing .shp-table th, body.sh-printing .shp-table td.out { -webkit-print-color-adjust:exact; print-color-adjust:exact; }
+    }
     /* 勤怠（T-2b） */
     .att-modal-box { width:min(1320px,100%); }
     .att-table td { white-space:nowrap; }
@@ -6637,6 +7188,8 @@
     <!-- 調査集計（管理者専用）。調査員×日の件数・ペース・打刻位置。周回管理と同じく既定 display:none。 -->
     <button class="layer-btn acct-btn" id="sumBtn" style="display:none" onclick="openSurveySummary()" title="調査員×日の件数・ペース・離れ打ちの集計">📊 調査集計</button>
     <button class="layer-btn acct-btn" id="attBtn" style="display:none" onclick="openAttendance()" title="タイムカードの月×人の一覧・CSV出力（管理者専用）">🕒 勤怠</button>
+    <!-- シフト（S-1・管理者専用）。シフトを使う店（今は名古屋）の管理者だけ（shShowButton が出す） -->
+    <button class="layer-btn acct-btn" id="shiftBtn" style="display:none" onclick="openShift()" title="シフト（日付×号車）の月表・代理登録・号車の設定・印刷（管理者専用）">📅 シフト</button>
     <!-- 除外エリア（管理者専用）。地図で多角形を描き、範囲内のピンを Excel 出力から外す。既定 display:none。 -->
     <button class="layer-btn zone-btn" id="zoneBtn" style="display:none" onclick="toggleZonePanel()" title="寺社所有地など調査不要な区画を描く／直す／消す（管理者専用）">🚫 除外エリア</button>
     <!-- 既定ON・記憶しない（開き直すたびONから）。件数は出力と同じ対象（チェックがあれば選択分）で数える。 -->
@@ -6923,6 +7476,49 @@
   </div>
 </div>
 
+<!-- シフト（S-1・管理者専用）。月曜始まりの月表（日付×号車・直行は別の行） -->
+<div id="shiftModal" class="kouzu-modal" style="display:none">
+  <div class="kouzu-modal-box acct-modal-box sh-modal-box">
+    <div class="kouzu-modal-title">📅 シフト（日付×号車）</div>
+    <div class="sum-ctl">
+      拠点 <select id="shBranch" onchange="loadShiftAdmin()"></select>
+      <button class="sh-mini" onclick="shMoveMonth(-1)">◀ 前の月</button>
+      月 <input type="month" id="shMonth" onchange="loadShiftAdmin()">
+      <button class="sh-mini" onclick="shMoveMonth(1)">次の月 ▶</button>
+      <span class="acct-meta" id="shMeta"></span>
+      <button class="sum-xlsx" onclick="openShCars()">号車の設定</button>
+      <button class="sum-xlsx sh-print-btn" onclick="printShift()">印刷（A3横）</button>
+    </div>
+    <div class="acct-note">号車の行・直行の行をクリックすると代理で登録・変更・取消できます（日付の制限なし・理由は不要）。日付の「受付停止」で、調査員がその日を登録・変更できなくなります。テスト用アカウントの登録は表と印刷に出しません。</div>
+    <div class="acct-note sh-warn" id="shWarn" style="display:none"></div>
+    <div class="acct-table-wrap sh-grid" id="shGrid"></div>
+    <div class="kouzu-modal-actions"><button class="kouzu-cancel" onclick="closeShift()">閉じる</button></div>
+  </div>
+</div>
+<div id="shEditModal" class="kouzu-modal sh-sub-modal" style="display:none">
+  <div class="kouzu-modal-box">
+    <div class="kouzu-modal-title">📅 シフトの代理登録</div>
+    <div id="shEditBody"></div>
+  </div>
+</div>
+<div id="shCarsModal" class="kouzu-modal sh-sub-modal" style="display:none">
+  <div class="kouzu-modal-box acct-modal-box sh-cars-box">
+    <div class="kouzu-modal-title">🚗 号車の設定</div>
+    <div class="acct-note">優先する人：調査員画面で、その人には空いていれば最初から選んだ状態で出し、ほかの人には最後に「（○○さん優先）」と出します（ほかの人も登録できます）。停止期間（車検など）と使用終了の車は、調査員が新しく登録できません。使用終了の車も過去の表には残ります。</div>
+    <div class="acct-table-wrap">
+      <table class="acct-table sh-cars-table">
+        <thead><tr><th>番号</th><th>表示名</th><th>並び</th><th>優先する人</th><th>停止期間</th><th>使用終了</th></tr></thead>
+        <tbody id="shCarsBody"></tbody>
+      </table>
+    </div>
+    <div class="sum-ctl">号車を追加：番号 <input id="shCarNewId" size="4" placeholder="6"> <button class="sh-mini" onclick="shCarsAdd()">追加</button></div>
+    <div class="kouzu-modal-actions">
+      <button class="kouzu-cancel" onclick="closeShCars()">閉じる</button>
+      <button class="kouzu-save" onclick="shCarsSave()">保存</button>
+    </div>
+  </div>
+</div>
+
 <!-- 勤怠（T-2b・管理者専用・読むだけ）。自店だけ。オーナーだけ拠点を切り替えられる -->
 <div id="attModal" class="kouzu-modal" style="display:none">
   <div class="kouzu-modal-box acct-modal-box att-modal-box">
@@ -7077,5 +7673,7 @@
 </div>
 
 <div class="toast" id="toast"></div>
+<!-- シフトの印刷用（printShift が中身を入れる。印刷中だけ、これ以外を隠す） -->
+<div id="shPrint"></div>
 </body>
 </html>

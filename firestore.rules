@@ -373,5 +373,180 @@ service cloud.firestore {
       allow delete: if false;
     }
     // ───────────────────────────────────────────────────────────────
+
+    // ───────────────────────────────────────────────────────────────
+    // シフト（S-1・2026-12）。社有車の予約表を兼ねるので、車の二重予約をここで止める。
+    //   shifts/{日付}_{メール}         本体（1人1日1件は doc ID で決まる）
+    //   shift_slots/{店}_{日付}_{号車}  「この日のこの車は誰のもの」の札（1台1日1人は doc ID で決まる）
+    //   shift_config/{店}              号車・停止日・優先する人・使用終了・受付しない日・受付開始日（openFrom）
+    //   本体と札は必ず同じ書き込みでそろえる：号車ありの本体を作る・号車を変えるときは新しい札を一緒に作り、
+    //   古い札は一緒に消す。札だけ作る・札だけ消すは拒否する。札の上書き（update）は管理者も含めて誰もできない
+    //   ＝同じ車を2人が同時に取りに来ても、後から届いた書き込みは「札の上書き」になって丸ごと失敗する。
+    //   shift_config が無い店（京都など）は誰も登録できない。
+    function shiftCfgPath(b) {
+      return /databases/$(database)/documents/shift_config/$(b);
+    }
+    function shiftSlotPath(b, date, car) {
+      return /databases/$(database)/documents/shift_slots/$(b + '_' + date + '_' + car);
+    }
+    function shiftPath(date, email) {
+      return /databases/$(database)/documents/shifts/$(date + '_' + email);
+    }
+    function hmOk(s) {
+      return s is string && s.matches('^([01][0-9]|2[0-3]):[0-5][0-9]$');
+    }
+    // その日の 0:00（JST）
+    function shiftDayStart(date) {
+      return timestamp.date(int(date[0:4]), int(date[5:7]), int(date[8:10])) - duration.value(9, 'h');
+    }
+    // 当月か翌月まで（JST）
+    function shiftMonthOk(date) {
+      let t = request.time + duration.value(9, 'h');
+      return int(date[0:4]) * 12 + int(date[5:7]) <= t.year() * 12 + t.month() + 1;
+    }
+    function shiftDocOk(d, id) {
+      return d.keys().hasOnly(['branch', 'date', 'email', 'mode', 'car', 'start', 'end', 'by', 'updatedAt'])
+        && d.keys().hasAll(['branch', 'date', 'email', 'mode', 'car', 'start', 'end', 'by', 'updatedAt'])
+        && d.branch is string && d.branch.size() > 0
+        && ymdOk(d.date)
+        && d.email is string && d.email.size() > 0 && d.email == d.email.lower()
+        && id == d.date + '_' + d.email
+        && d.mode in ['office', 'direct']
+        && (d.mode == 'direct' ? d.car == null : (d.car is string && d.car.size() > 0))
+        && hmOk(d.start) && hmOk(d.end) && d.start < d.end
+        && d.by == emailLc()
+        && d.updatedAt == request.time;
+    }
+    // 自分の打刻区分（displayNames/{トークンのメール}.punchType）
+    function myPunchType() {
+      let dn = /databases/$(database)/documents/displayNames/$(request.auth.token.email);
+      return exists(dn) ? get(dn).data.get('punchType', 'none') : 'none';
+    }
+    // 新しく取る車：設定にあって、使用終了でない（管理者も同じ）
+    function shiftCarNewOk(cfg, d) {
+      return d.car == null || (d.car in cfg.cars && cfg.cars[d.car].get('retired', false) != true);
+    }
+    // 調査員本人だけにかかる車の条件：停止日でない・使用終了でない（号車を変えない時刻の変更も含む。取消はできる）。
+    //   優先する人（preferred）がいる車も、ほかの調査員が登録できる（画面で並びを変えるだけ。2026-12-19 乾）。
+    function shiftCarSelfOk(cfg, d) {
+      return d.car == null
+        || (d.car in cfg.cars
+            && cfg.cars[d.car].get('retired', false) != true
+            && !(d.date in cfg.cars[d.car].get('stopDays', [])));
+    }
+    // 調査員本人だけにかかる日付の条件：受付開始日以降・受付する日・前日まで・当月か翌月
+    function shiftDateSelfOk(cfg, date) {
+      return date >= cfg.openFrom
+        && !(date in cfg.get('closedDays', []))
+        && request.time < shiftDayStart(date)
+        && shiftMonthOk(date);
+    }
+    // 号車ありなら、書き込みのあとに自分の札がある（新しく作る札か、もともと持っている札）
+    function shiftNewSlotOk(d) {
+      return d.car == null
+        || (existsAfter(shiftSlotPath(d.branch, d.date, d.car))
+            && getAfter(shiftSlotPath(d.branch, d.date, d.car)).data.email == d.email);
+    }
+    // 号車を変える・外すなら、古い札は同じ書き込みで消えている
+    function shiftOldSlotGone(o, newCar) {
+      return o.car == null || o.car == newCar || !existsAfter(shiftSlotPath(o.branch, o.date, o.car));
+    }
+    // 代理登録の相手：自店の office／direct の人で、区分が合っている
+    function shiftPersonOk(d) {
+      let dn = /databases/$(database)/documents/displayNames/$(d.email);
+      return exists(dn) && dnBranch(d.email, get(dn).data) == d.branch
+        && get(dn).data.get('punchType', 'none') == d.mode;
+    }
+    function shiftCreateOk(d, id) {
+      let cfgP = shiftCfgPath(d.branch);
+      return shiftDocOk(d, id)
+        && exists(cfgP)
+        && shiftCarNewOk(get(cfgP).data, d)
+        && shiftNewSlotOk(d)
+        && ((d.email == emailLc() && d.branch == userBranch() && myPunchType() == d.mode
+             && shiftDateSelfOk(get(cfgP).data, d.date) && shiftCarSelfOk(get(cfgP).data, d))
+            || (isAdmin() && zoneBranchOk(d.branch) && shiftPersonOk(d)));
+    }
+    // 変更：店・日付・人・区分は変えられない。管理者は相手の打刻区分に関係なく変えられる（none に変えた人の分も）
+    function shiftUpdateOk(o, d, id) {
+      let cfgP = shiftCfgPath(o.branch);
+      return shiftDocOk(d, id)
+        && d.branch == o.branch && d.email == o.email && d.date == o.date && d.mode == o.mode
+        && exists(cfgP)
+        && (d.car == o.car || shiftCarNewOk(get(cfgP).data, d))
+        && shiftNewSlotOk(d)
+        && shiftOldSlotGone(o, d.car)
+        && ((o.email == emailLc() && o.branch == userBranch() && myPunchType() == d.mode
+             && shiftDateSelfOk(get(cfgP).data, d.date) && shiftCarSelfOk(get(cfgP).data, d))
+            || (isAdmin() && zoneBranchOk(o.branch)));
+    }
+    // 取消：札も同じ書き込みで消す。本人は前日まで。管理者はいつでも（相手の打刻区分に関係なく）
+    function shiftDeleteOk(o) {
+      return shiftOldSlotGone(o, null)
+        && ((o.email == emailLc() && request.time < shiftDayStart(o.date))
+            || (isAdmin() && zoneBranchOk(o.branch)));
+    }
+    match /shifts/{shiftId} {
+      // まだ無い doc の get は読ませる（登録の前に「もう登録があるか」を確かめるため。中身が無いので漏れない）
+      allow read: if isSignedIn() && (resource == null || zoneBranchOk(resource.data.branch));
+      allow create: if isSignedIn() && shiftCreateOk(request.resource.data, shiftId);
+      allow update: if isSignedIn() && shiftUpdateOk(resource.data, request.resource.data, shiftId);
+      allow delete: if isSignedIn() && shiftDeleteOk(resource.data);
+    }
+
+    // 札。作れるのは、同じ書き込みで本人の本体がこの車に変わるときだけ。
+    //   消せるのは、今この札を持っている本体が同じ書き込みで消える・別の車に変わるときだけ。
+    function slotDocOk(s, id) {
+      return s.keys().hasOnly(['branch', 'date', 'car', 'email'])
+        && s.keys().hasAll(['branch', 'date', 'car', 'email'])
+        && s.branch is string && s.branch.size() > 0
+        && ymdOk(s.date)
+        && s.car is string && s.car.size() > 0
+        && s.email is string && s.email.size() > 0
+        && id == s.branch + '_' + s.date + '_' + s.car;
+    }
+    function slotWriterOk(s) {
+      return s.email == emailLc() || (isAdmin() && zoneBranchOk(s.branch));
+    }
+    function slotCreateOk(s, id) {
+      let sp = shiftPath(s.date, s.email);
+      return slotDocOk(s, id)
+        && existsAfter(sp)
+        && getAfter(sp).data.car == s.car
+        && getAfter(sp).data.branch == s.branch
+        && (!exists(sp) || get(sp).data.car != s.car)
+        && slotWriterOk(s);
+    }
+    function slotDeleteOk(s) {
+      let sp = shiftPath(s.date, s.email);
+      return exists(sp)
+        && get(sp).data.car == s.car
+        && get(sp).data.branch == s.branch
+        && (!existsAfter(sp) || getAfter(sp).data.car != s.car)
+        && slotWriterOk(s);
+    }
+    match /shift_slots/{slotId} {
+      allow read: if isSignedIn() && (resource == null || zoneBranchOk(resource.data.branch));
+      allow create: if isSignedIn() && slotCreateOk(request.resource.data, slotId);
+      allow delete: if isSignedIn() && slotDeleteOk(resource.data);
+      allow update: if false;
+    }
+
+    // 店ごとの設定。読むのは自店の人（全店扱いは全店）。書くのは自店の管理者だけ。消すのは誰もできない。
+    //   cars: { "1": {label, order, preferred(優先する人のメール|null), retired(bool), retiredAt, stops:[{from,to,memo}], stopDays:[日付…]} }
+    //   stopDays は stops を日付に展開したもの（ルールは期間を順に調べられないので、管理画面が一緒に保存する）。
+    function shiftCfgOk(c) {
+      return c.keys().hasOnly(['openFrom', 'closedDays', 'cars', 'updatedBy', 'updatedAt'])
+        && c.keys().hasAll(['openFrom', 'closedDays', 'cars'])
+        && ymdOk(c.openFrom)
+        && c.closedDays is list && c.closedDays.size() <= 400
+        && c.cars is map && c.cars.size() <= 30;
+    }
+    match /shift_config/{branch} {
+      allow read: if isSignedIn() && zoneBranchOk(branch);
+      allow create, update: if isAdmin() && zoneBranchOk(branch) && shiftCfgOk(request.resource.data);
+      allow delete: if false;
+    }
+    // ───────────────────────────────────────────────────────────────
   }
 }

@@ -31,6 +31,14 @@
         { "fieldPath": "branch", "order": "ASCENDING" },
         { "fieldPath": "workDate", "order": "ASCENDING" }
       ]
+    },
+    {
+      "collectionGroup": "shifts",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "branch", "order": "ASCENDING" },
+        { "fieldPath": "date", "order": "ASCENDING" }
+      ]
     }
   ],
   "fieldOverrides": []

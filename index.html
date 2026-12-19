@@ -15,7 +15,7 @@
   <!-- Firebase SDK -->
   <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
-    import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged }
+    import { getAuth, connectAuthEmulator, signInWithEmailAndPassword, signOut, onAuthStateChanged }
       from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
     import { getFirestore, connectFirestoreEmulator, collection, addDoc, query, where, getDocs, getDoc, getDocFromServer, onSnapshot, updateDoc, deleteDoc, doc, setDoc, deleteField, serverTimestamp, runTransaction, Timestamp }
       from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
@@ -43,15 +43,26 @@
     const IS_LOCALHOST = location.hostname === "localhost" || location.hostname === "127.0.0.1";
     const IS_EMULATOR = IS_LOCALHOST && new URLSearchParams(location.search).get("emu") === "1";
     const EMU_FIRESTORE_PORT = 8080;   // firebase.json の emulators.firestore.port と一致させること
+    // ?emu=1&authEmu=1 のときだけ Auth もエミュレータ（admin.html と同じ opt-in。S-1 で追加）。
+    //   シフトの確認で、テスト用でない役（調査員2人・優先する人・管理者）のダミーアカウントを使うため。
+    //   Auth エミュレータのトークンは本番の zenrin では通らないので、地図は出ない（仕様）。
+    const IS_AUTH_EMULATOR = IS_EMULATOR && new URLSearchParams(location.search).get("authEmu") === "1";
+    const EMU_AUTH_PORT = 9099;        // firebase.json の emulators.auth.port と一致させること
     if (IS_EMULATOR) {
       connectFirestoreEmulator(db, location.hostname, EMU_FIRESTORE_PORT);
       console.warn(`[emulator] Firestore -> ${location.hostname}:${EMU_FIRESTORE_PORT}（本番DBには書き込みません）`);
+      if (IS_AUTH_EMULATOR) {
+        connectAuthEmulator(auth, `http://${location.hostname}:${EMU_AUTH_PORT}`, { disableWarnings: true });
+        console.warn(`[emulator] Auth -> ${location.hostname}:${EMU_AUTH_PORT}（本番Authには触れません）`);
+      }
       const showEmuBanner = () => {
         if (document.getElementById("emuBanner")) return;
         document.documentElement.classList.add("emu-on");
         const bar = document.createElement("div");
         bar.id = "emuBanner";
-        bar.textContent = `🧪 エミュレータ接続中（Firestore :${EMU_FIRESTORE_PORT} / Auth・地図は本番）— 本番データではありません`;
+        bar.textContent = IS_AUTH_EMULATOR
+          ? `🧪 エミュレータ接続中（Firestore :${EMU_FIRESTORE_PORT} / Auth :${EMU_AUTH_PORT}・地図は出ません）— 本番データではありません`
+          : `🧪 エミュレータ接続中（Firestore :${EMU_FIRESTORE_PORT} / Auth・地図は本番）— 本番データではありません`;
         document.body.appendChild(bar);
         document.title = "🧪[EMU] " + document.title;
       };
@@ -798,6 +809,7 @@
       }
       setH();
       renderPunch();
+      shiftShowButton();   // シフト（S-1）：シフトを使う店の人だけボタンを出す
       punchTimer = setInterval(renderPunch, 30000);   // 日付・5時の切り替わりを画面に反映する
       if (punchMode === "office") loadPunchSite();   // 先読み（待たない）
       await loadPunches();
@@ -808,6 +820,7 @@
       punchLoaded = false; punchSite = undefined; punchBusy = false; punchLocating = false;
       if (punchTimer) { clearInterval(punchTimer); punchTimer = null; }
       hidePunchUndo();
+      shiftReset();   // シフト（S-1）の画面・状態も前の人のものを残さない
       const bar = document.getElementById("punchBar");
       if (bar) bar.style.display = "none";
       document.documentElement.style.setProperty("--punch-h", "0px");
@@ -1261,6 +1274,376 @@
       }
     }
 
+    // ═══════════════════════════════════════════════════════════════
+    // シフト（S-1・2026-12）
+    //   打刻区分が office／direct で、シフトを使う店（SHIFT_BRANCHES）の人だけ、打刻バーに「シフト」ボタンを出す。
+    //   none の人・京都は今までどおり（ボタンも出さない・何も読まない）。
+    //   登録・変更・取消はトランザクションでサーバーに確定してから「登録しました」と出す。
+    //   電波が無い・届かないときは「登録できていません」と出し、後から自動では送らない（打刻・ピンの控えのような送り直しはしない）。
+    //   二重予約を止める本体は firestore.rules（shifts と shift_slots を必ず同じ書き込みでそろえる）。
+    // ═══════════════════════════════════════════════════════════════
+    const SHIFT_BRANCHES = ["名古屋"];
+    const SHIFT_TIMEOUT_MS = 15000;   // これを過ぎたら「登録できていません」（以後の書き込みは止める）
+
+    // ── ここから S-1 シフト 純ロジック（scripts/verify-s1-shift.mjs が抜き出して確かめる。外の変数を使わない）──
+    const SHIFT_JST_MS = 9 * 3600000;
+    const SHIFT_WD = ["日", "月", "火", "水", "木", "金", "土"];
+    function shiftYmd(ms) { return new Date(ms + SHIFT_JST_MS).toISOString().slice(0, 10); }
+    function shiftAddMonth(ym, n) {
+      const t = Number(ym.slice(0, 4)) * 12 + Number(ym.slice(5, 7)) - 1 + n;
+      return Math.floor(t / 12) + "-" + String(t % 12 + 1).padStart(2, "0");
+    }
+    function shiftMonthDays(ym) {
+      const last = new Date(Date.UTC(Number(ym.slice(0, 4)), Number(ym.slice(5, 7)), 0)).getUTCDate();
+      const out = [];
+      for (let d = 1; d <= last; d++) out.push(ym + "-" + String(d).padStart(2, "0"));
+      return out;
+    }
+    function shiftWeekday(ymd) { return new Date(ymd + "T00:00:00Z").getUTCDay(); }
+    function shiftMD(ymd) { return Number(ymd.slice(5, 7)) + "/" + Number(ymd.slice(8, 10)) + "（" + SHIFT_WD[shiftWeekday(ymd)] + "）"; }
+    function shiftHM(s) { return String(s || "").replace(/^0(\d)/, "$1"); }   // "09:00" → "9:00"
+    // 調査員の画面に出す月：当月と翌月（JST）
+    function shiftMonths(nowMs) {
+      const cur = shiftYmd(nowMs).slice(0, 7);
+      return [cur, shiftAddMonth(cur, 1)];
+    }
+    // 受付開始前の月の案内（openFrom から作る）
+    function shiftOpenMessage(openFrom) { return Number(String(openFrom).slice(5, 7)) + "月分から受付します"; }
+    // 調査員本人がその日を登録・変更できるか（rules の shiftDateSelfOk と同じ条件）。
+    //   why：past（過去）/ today（当日）/ before（受付開始前）/ far（翌々月以降）/ closed（受付しない日）
+    function shiftDayState(cfg, date, nowMs) {
+      const today = shiftYmd(nowMs);
+      if (date < today) return { ok: false, why: "past" };
+      if (date === today) return { ok: false, why: "today" };
+      if (!cfg || !cfg.openFrom || date < cfg.openFrom) return { ok: false, why: "before" };
+      if (date.slice(0, 7) > shiftAddMonth(today.slice(0, 7), 1)) return { ok: false, why: "far" };
+      if ((cfg.closedDays || []).includes(date)) return { ok: false, why: "closed" };
+      return { ok: true, why: "" };
+    }
+    // 本人の取消は前日まで（受付しない日・受付開始前でも、前日までなら取り消せる。rules の shiftDeleteOk と同じ）
+    function shiftCanSelfCancel(date, nowMs) { return date > shiftYmd(nowMs); }
+    // 号車（並び順）。cfg.cars = { id: {label, order, preferred, retired, stopDays} }
+    function shiftCars(cfg) {
+      return Object.entries((cfg && cfg.cars) || {})
+        .map(([id, c]) => ({ id, label: (c && c.label) || (id + "号車"), order: Number(c && c.order) || 0,
+          preferred: (c && c.preferred) || null, retired: !!(c && c.retired === true),
+          stopDays: (c && Array.isArray(c.stopDays)) ? c.stopDays : [] }))
+        .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id, "ja", { numeric: true }));
+    }
+    // その日に新しく取れる車か（使用終了・停止日でない）
+    function shiftCarUsable(car, date) { return !car.retired && !car.stopDays.includes(date); }
+    // その日の空き号車（誰も取っていない・使用終了でない・停止日でない）
+    function shiftFreeCars(cfg, date, shifts) {
+      const taken = new Set(shifts.filter(s => s.date === date && s.car).map(s => s.car));
+      return shiftCars(cfg).filter(c => shiftCarUsable(c, date) && !taken.has(c.id));
+    }
+    // 優先する人の呼び名（「奥山 憲史」→「奥山」）
+    function shiftSurname(name) {
+      const n = String(name || "").trim();
+      return n.split(/[\s　]+/)[0] || n;
+    }
+    // 登録画面の号車の選択肢。優先する人がいる車は、本人には先頭に出して最初から選んだ状態、
+    //   ほかの人には最後に「5号車（奥山さん優先）」と出す（選べば普通に登録できる）。
+    //   free は自分の今の登録を除いて作った空き号車。keepCar（変更のときの今の車）があればそれを選んだ状態にする。
+    //   戻り値 {options:[{id, text}], selected}。selected が null なら最初は何も選ばない（優先の車しか空いていないとき）
+    function shiftCarOptions(free, me, nameOf, keepCar) {
+      const mine = free.filter(c => c.preferred === me);
+      const plain = free.filter(c => !c.preferred);
+      const others = free.filter(c => c.preferred && c.preferred !== me);
+      const options = mine.concat(plain).map(c => ({ id: c.id, text: c.label }))
+        .concat(others.map(c => ({ id: c.id, text: `${c.label}（${shiftSurname(nameOf(c.preferred))}さん優先）` })));
+      let selected = mine.length ? mine[0].id : (plain.length ? plain[0].id : null);
+      if (keepCar && options.some(o => o.id === keepCar)) selected = keepCar;
+      return { options, selected };
+    }
+    // 時刻の選択肢（15分刻み 6:00〜22:00）
+    function shiftTimeOptions() {
+      const out = [];
+      for (let m = 6 * 60; m <= 22 * 60; m += 15) out.push(String(Math.floor(m / 60)).padStart(2, "0") + ":" + String(m % 60).padStart(2, "0"));
+      return out;
+    }
+    // 時刻の初期値：前回登録した値（無い・おかしいときは 9:00〜15:00）
+    function shiftDefaultTimes(last) {
+      const ok = s => typeof s === "string" && /^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(s);
+      return (last && ok(last.start) && ok(last.end) && last.start < last.end)
+        ? { start: last.start, end: last.end } : { start: "09:00", end: "15:00" };
+    }
+    // その日の登録の並び（号車の順 → 直行は開始時刻の順）
+    function shiftDayRows(cfg, date, shifts) {
+      const order = new Map(shiftCars(cfg).map((c, i) => [c.id, i]));
+      const ord = s => (s.car == null ? 1000 : (order.has(s.car) ? order.get(s.car) : 999));
+      return shifts.filter(s => s.date === date)
+        .sort((a, b) => ord(a) - ord(b) || String(a.start).localeCompare(String(b.start)) || String(a.email).localeCompare(String(b.email)));
+    }
+    // ── ここまで S-1 シフト 純ロジック ──
+
+    let shiftCfg = null;       // shift_config/{店}（無ければ null＝この店はまだ使えない）
+    let shiftList = [];        // 当月・翌月の shifts（自店）
+    let shiftMonth = null;     // 表示中の月 "YYYY-MM"
+    let shiftDate = null;      // 開いている日
+    let shiftBusy = false;
+    let shiftLoadGen = 0;
+    function shiftEnabled() { return punchEnabled() && SHIFT_BRANCHES.includes(punchBranch); }
+    function shiftLastKey() { return "shiftLastTime:" + punchEmail; }
+    function shiftCarLabel(id) {
+      const c = shiftCars(shiftCfg).find(x => x.id === id);
+      return c ? c.label : (id + "号車");
+    }
+    function shiftSetBody(html) { document.getElementById("shiftBody").innerHTML = html; }
+    function shiftShowButton() {
+      const b = document.getElementById("shiftBtn");
+      if (b) b.style.display = shiftEnabled() ? "" : "none";
+    }
+    function shiftReset() {
+      shiftCfg = null; shiftList = []; shiftMonth = null; shiftDate = null; shiftBusy = false; shiftLoadGen++;
+      const m = document.getElementById("shiftModal");
+      if (m) m.style.display = "none";
+      const p = document.getElementById("shiftDayPanel");
+      if (p) p.style.display = "none";
+      const b = document.getElementById("shiftBtn");
+      if (b) b.style.display = "none";
+    }
+
+    window.openShift = () => {
+      if (!shiftEnabled()) return;
+      const ms = shiftMonths(Date.now());
+      if (!ms.includes(shiftMonth)) shiftMonth = ms[0];
+      document.getElementById("shiftModal").style.display = "flex";
+      loadShifts();
+    };
+    window.closeShift = () => {
+      document.getElementById("shiftModal").style.display = "none";
+      document.getElementById("shiftDayPanel").style.display = "none";
+      shiftDate = null;
+    };
+    window.shiftSetMonth = (ym) => { shiftMonth = ym; renderShift(); };
+
+    // 設定と当月・翌月の登録をサーバーから読む（読めなければ案内だけ出す。古い表は出さない）
+    async function loadShifts() {
+      const gen = ++shiftLoadGen;
+      const [m0, m1] = shiftMonths(Date.now());
+      renderShiftTabs();
+      shiftSetBody(`<div class="shift-msg">読み込み中…</div>`);
+      try {
+        const [cs, ss] = await Promise.all([
+          getDocFromServer(doc(db, "shift_config", punchBranch)),
+          getDocs(query(collection(db, "shifts"), where("branch", "==", punchBranch),
+            where("date", ">=", m0 + "-01"), where("date", "<=", m1 + "-31"))),
+        ]);
+        if (gen !== shiftLoadGen) return;
+        shiftCfg = cs.exists() ? cs.data() : null;
+        shiftList = ss.docs.map(d => d.data());
+      } catch (e) {
+        if (gen !== shiftLoadGen) return;
+        console.error("シフトの読み込み", e);
+        shiftSetBody(`<div class="shift-msg">読み込めませんでした。電波を確かめて、もう一度開いてください。</div>`);
+        return;
+      }
+      renderShift();
+      if (shiftDate && document.getElementById("shiftDayPanel").style.display !== "none") renderShiftDay();
+    }
+
+    function renderShiftTabs() {
+      const ms = shiftMonths(Date.now());
+      document.getElementById("shiftTabs").innerHTML = ms.map(ym =>
+        `<button class="shift-tab${ym === shiftMonth ? " on" : ""}" onclick="shiftSetMonth('${ym}')">${Number(ym.slice(5, 7))}月</button>`).join("");
+    }
+
+    function renderShift() {
+      renderShiftTabs();
+      if (!shiftCfg) { shiftSetBody(`<div class="shift-msg">この店のシフトはまだ使えません。</div>`); return; }
+      if (shiftMonth < String(shiftCfg.openFrom || "").slice(0, 7)) {
+        shiftSetBody(`<div class="shift-msg">${escHtml(shiftOpenMessage(shiftCfg.openFrom))}</div>`);
+        return;
+      }
+      const today = shiftYmd(Date.now());
+      const closed = new Set(shiftCfg.closedDays || []);
+      const mineCount = shiftList.filter(s => s.email === punchEmail && s.date.slice(0, 7) === shiftMonth).length;
+      const html = [`<div class="shift-sum">あなたの登録：${mineCount}日（日付をタップして登録・変更）</div>`];
+      for (const date of shiftMonthDays(shiftMonth)) {
+        const rows = shiftDayRows(shiftCfg, date, shiftList);
+        const wd = shiftWeekday(date);
+        const cls = ["shift-day"];
+        if (date < today) cls.push("past");
+        if (date === today) cls.push("today");
+        if (wd === 0) cls.push("sun");
+        if (wd === 6) cls.push("sat");
+        if (rows.some(s => s.email === punchEmail)) cls.push("mine");
+        const lines = rows.map(s =>
+          `<div class="shift-line${s.email === punchEmail ? " me" : ""}">${escHtml(s.car ? shiftCarLabel(s.car) : "直行")}　${escHtml(staffName(s.email))}　${shiftHM(s.start)}〜${shiftHM(s.end)}</div>`).join("");
+        let free;
+        if (closed.has(date)) free = `<span class="shift-closed">受付なし</span>`;
+        else if (date < shiftCfg.openFrom || date < today) free = "";   // 過去の日は空きを出さない
+        else {
+          const f = shiftFreeCars(shiftCfg, date, shiftList);
+          free = f.length ? `空き：${escHtml(f.map(c => c.label).join("・"))}` : `<span class="shift-full">空き号車なし</span>`;
+        }
+        html.push(`<div class="${cls.join(" ")}" id="shiftRow_${date}" onclick="openShiftDay('${date}')">
+          <div class="shift-date">${shiftMD(date)}</div>
+          <div class="shift-rows">${lines}<div class="shift-free">${free}</div></div></div>`);
+      }
+      shiftSetBody(html.join(""));
+      // 当月は今日の行（無ければ先頭）から見せる
+      const row = document.getElementById("shiftRow_" + today);
+      if (row && !shiftDate) row.scrollIntoView({ block: "start" });
+    }
+
+    window.openShiftDay = (date) => {
+      shiftDate = date;
+      document.getElementById("shiftDayPanel").style.display = "flex";
+      renderShiftDay();
+    };
+    window.closeShiftDay = () => {
+      document.getElementById("shiftDayPanel").style.display = "none";
+      shiftDate = null;
+    };
+
+    function shiftSelectHtml(id, list, sel) {
+      const opts = list.slice();
+      if (sel && !opts.includes(sel)) opts.push(sel);
+      opts.sort();
+      return `<select id="${id}">` + opts.map(t => `<option value="${t}"${t === sel ? " selected" : ""}>${shiftHM(t)}</option>`).join("") + `</select>`;
+    }
+
+    function renderShiftDay() {
+      const box = document.getElementById("shiftDayBox");
+      const date = shiftDate;
+      if (!date || !shiftCfg) { box.innerHTML = ""; return; }
+      const now = Date.now();
+      const st = shiftDayState(shiftCfg, date, now);
+      const rows = shiftDayRows(shiftCfg, date, shiftList);
+      const mine = rows.find(s => s.email === punchEmail) || null;
+      const dis = shiftBusy ? " disabled" : "";
+      const out = [`<div class="punch-modal-title">${shiftMD(date)}</div>`];
+      out.push(rows.length
+        ? rows.map(s => `<div class="shift-line${s.email === punchEmail ? " me" : ""}">${escHtml(s.car ? shiftCarLabel(s.car) : "直行")}　${escHtml(staffName(s.email))}　${shiftHM(s.start)}〜${shiftHM(s.end)}</div>`).join("")
+        : `<div class="shift-none">まだ登録はありません</div>`);
+      const msg = {
+        today: "当日の登録・変更・取消は、店に連絡してください。",
+        past: "過ぎた日は登録・変更できません。",
+        before: shiftOpenMessage(shiftCfg.openFrom || ""),
+        far: "登録できるのは翌月分までです。",
+        closed: "この日は受付していません。",
+      };
+      if (!st.ok) {
+        out.push(`<div class="shift-warn">${escHtml(msg[st.why] || "")}</div>`);
+        if (mine && shiftCanSelfCancel(date, now)) {
+          out.push(`<div class="punch-modal-actions"><button class="punch-modal-cancel" onclick="shiftCancelMine()"${dis}>自分の登録を取り消す</button></div>`);
+        }
+      } else {
+        // 登録・変更のフォーム
+        const times = mine ? { start: mine.start, end: mine.end } : shiftDefaultTimes(shiftReadLast());
+        let carHtml = `<div class="shift-form-row"><span>号車</span><b>直行（号車なし）</b></div>`;
+        let canSave = true;
+        if (punchMode === "office") {
+          const others = shiftList.filter(s => !(s.email === punchEmail && s.date === date));
+          const free = shiftFreeCars(shiftCfg, date, others);
+          const co = shiftCarOptions(free, punchEmail, staffName, mine ? mine.car : null);
+          if (!co.options.length) {
+            carHtml = `<div class="shift-warn">この日は空いている号車がありません。</div>`;
+            canSave = false;
+          } else {
+            carHtml = `<div class="shift-form-row"><span>号車</span><select id="shiftCarSel">`
+              + (co.selected == null ? `<option value="" selected>選んでください</option>` : "")
+              + co.options.map(o => `<option value="${escHtml(o.id)}"${o.id === co.selected ? " selected" : ""}>${escHtml(o.text)}</option>`).join("")
+              + `</select></div>`;
+          }
+        }
+        out.push(`<div class="shift-form">${carHtml}`
+          + (canSave ? `<div class="shift-form-row"><span>時間</span>${shiftSelectHtml("shiftStartSel", shiftTimeOptions(), times.start)}〜${shiftSelectHtml("shiftEndSel", shiftTimeOptions(), times.end)}</div>` : "")
+          + `</div>`);
+        const btns = [];
+        if (mine) btns.push(`<button class="punch-modal-cancel" onclick="shiftCancelMine()"${dis}>取り消す</button>`);
+        if (canSave) btns.push(`<button class="punch-modal-ok" onclick="shiftSave()"${dis}>${mine ? "変更する" : "登録する"}</button>`);
+        out.push(`<div class="punch-modal-actions">${btns.join("")}</div>`);
+      }
+      if (shiftBusy) out.push(`<div class="shift-busy">送信中…（確定するまで画面を閉じないでください）</div>`);
+      out.push(`<div class="punch-modal-actions"><button class="punch-modal-cancel" onclick="closeShiftDay()"${dis}>閉じる</button></div>`);
+      box.innerHTML = out.join("");
+    }
+
+    function shiftReadLast() {
+      try { return JSON.parse(localStorage.getItem(shiftLastKey()) || "null"); } catch (e) { return null; }
+    }
+
+    window.shiftSave = () => {
+      const date = shiftDate;
+      if (!date) return;
+      const start = (document.getElementById("shiftStartSel") || {}).value;
+      const end = (document.getElementById("shiftEndSel") || {}).value;
+      let car = null;
+      if (punchMode === "office") {
+        car = (document.getElementById("shiftCarSel") || {}).value || "";
+        if (!car) { showToast("号車を選んでください", "warn"); return; }
+      }
+      if (!start || !end || start >= end) { showToast("終わりの時刻は始まりより後にしてください", "warn"); return; }
+      shiftCommit("save", date, car, start, end);
+    };
+    window.shiftCancelMine = () => {
+      const date = shiftDate;
+      if (!date) return;
+      if (!confirm(`${shiftMD(date)} の登録を取り消します。よろしいですか？`)) return;
+      shiftCommit("delete", date, null, null, null);
+    };
+
+    // 本体と札をトランザクションで一緒に書く。サーバーで確定してから結果を出す。
+    //   電波が無い・SHIFT_TIMEOUT_MS を過ぎた → 「登録できていません」。以後このトランザクションは書き込まない（aborted）。
+    async function shiftCommit(action, date, car, start, end) {
+      if (shiftBusy) return;
+      const isDel = action === "delete";
+      const failMsg = isDel ? "取り消せていません" : "登録できていません";
+      if (!navigator.onLine) { showToast(`${failMsg}（電波がありません）`, "error"); return; }
+      const email = punchEmail, branch = punchBranch, mode = punchMode;
+      const shRef = doc(db, "shifts", `${date}_${email}`);
+      let aborted = false, timer = null, wasNew = false;
+      shiftBusy = true;
+      renderShiftDay();
+      const work = runTransaction(db, async tx => {
+        const cur = await tx.get(shRef);
+        const old = cur.exists() ? cur.data() : null;
+        wasNew = !old;
+        const newSlot = (!isDel && car && (!old || old.car !== car)) ? doc(db, "shift_slots", `${branch}_${date}_${car}`) : null;
+        if (newSlot) {
+          const s = await tx.get(newSlot);
+          if (s.exists()) throw Object.assign(new Error("taken"), { code: "shift/taken" });
+        }
+        if (aborted) throw Object.assign(new Error("aborted"), { code: "shift/aborted" });
+        if (isDel) {
+          if (!old) return;   // もう無い
+          tx.delete(shRef);
+          if (old.car) tx.delete(doc(db, "shift_slots", `${old.branch}_${old.date}_${old.car}`));
+          return;
+        }
+        tx.set(shRef, { branch, date, email, mode, car: mode === "direct" ? null : car, start, end, by: email, updatedAt: serverTimestamp() });
+        if (newSlot) tx.set(newSlot, { branch, date, car, email });
+        if (old && old.car && old.car !== car) tx.delete(doc(db, "shift_slots", `${old.branch}_${old.date}_${old.car}`));
+      });
+      const timeout = new Promise((_, rej) => {
+        timer = setTimeout(() => { aborted = true; rej(Object.assign(new Error("timeout"), { code: "shift/timeout" })); }, SHIFT_TIMEOUT_MS);
+      });
+      try {
+        await Promise.race([work, timeout]);
+        if (!isDel) {
+          try { localStorage.setItem(shiftLastKey(), JSON.stringify({ start, end })); } catch (e) {}
+        }
+        showToast(isDel ? "取り消しました" : (wasNew ? "登録しました" : "変更しました"), "ok");
+        shiftBusy = false;
+        closeShiftDay();
+      } catch (e) {
+        shiftBusy = false;
+        const code = (e && e.code) || "";
+        console.warn("シフトの書き込み", code, e);
+        if (code === "shift/taken") showToast("先に登録されました（ほかの号車を選んでください）", "error");
+        else if (code === "shift/timeout" || code === "unavailable" || code === "shift/aborted" || !navigator.onLine) showToast(`${failMsg}（通信を確かめてください）`, "error");
+        else if (code === "permission-denied") showToast(`${failMsg}（受付の条件に合いません。表を読み直しました）`, "error");
+        else showToast(`${failMsg}（${code || "エラー"}）`, "error");
+      } finally {
+        clearTimeout(timer);
+      }
+      work.catch(() => {});   // 時間切れのあとに届いた失敗は捨てる
+      loadShifts();           // どの場合もサーバーの今の表に合わせる
+    }
+
     // ===== AUTH =====
     // 起動直後は #boot だけを出し、認証が確定してから振り分ける（ログイン画面のチラつき防止）。
     onAuthStateChanged(auth, async user => {
@@ -1299,6 +1682,8 @@
         }
         document.getElementById("loginScreen").style.display = "flex";
         document.getElementById("mapScreen").style.display = "none";
+        // ログイン中…のまま残ると、開き直さずに次の人がログインできない（前からの不具合・2026-12 修正）
+        { const lb = document.getElementById("loginBtn"); if (lb) { lb.disabled = false; lb.textContent = "ログイン"; } }
       }
     });
 
@@ -4125,6 +4510,61 @@
     .youto-info { top: calc(130px + var(--punch-h, 0px)); }
     .pin-limit-notice, .pin-load-notice { top: calc(172px + var(--punch-h, 0px)); }
 
+    /* ===== シフト（S-1） ===== */
+    .shift-open-btn {
+      padding: 8px 10px; border-radius: 8px; border: 1px solid #60a5fa; background: transparent;
+      color: #bfdbfe; font-size: 13px; font-weight: 700; font-family: inherit; cursor: pointer; white-space: nowrap;
+    }
+    .shift-modal {
+      position: fixed; inset: 0; z-index: 1000; background: #0b1220; display: flex; flex-direction: column;
+    }
+    .emu-on .shift-modal { top: 26px; }
+    .shift-box { display: flex; flex-direction: column; height: 100%; color: #e5e7eb; }
+    .shift-head {
+      display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid #1f2937; background: #0f172a;
+    }
+    .shift-title { font-size: 16px; font-weight: 700; color: #f9fafb; }
+    .shift-tabs { display: flex; gap: 6px; flex: 1; }
+    .shift-tab {
+      padding: 6px 12px; border-radius: 16px; border: 1px solid #374151; background: #111827; color: #d1d5db;
+      font-size: 14px; font-weight: 700; font-family: inherit; cursor: pointer;
+    }
+    .shift-tab.on { background: #2563eb; border-color: #2563eb; color: #fff; }
+    .shift-close {
+      padding: 6px 12px; border-radius: 8px; border: none; background: #374151; color: #e5e7eb;
+      font-size: 14px; font-weight: 700; font-family: inherit; cursor: pointer;
+    }
+    .shift-body { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding-bottom: 24px; }
+    .shift-msg { padding: 32px 16px; text-align: center; font-size: 16px; font-weight: 700; color: #f9fafb; }
+    .shift-sum { padding: 8px 12px; font-size: 12px; color: #9ca3af; }
+    .shift-day { display: flex; gap: 10px; padding: 8px 12px; border-bottom: 1px solid #1f2937; cursor: pointer; }
+    .shift-day.past { opacity: 0.45; }
+    .shift-day.today { background: #1e293b; }
+    .shift-day.mine { box-shadow: inset 4px 0 0 #60a5fa; }
+    .shift-date { flex: 0 0 74px; font-size: 14px; font-weight: 700; color: #f9fafb; white-space: nowrap; }
+    .shift-day.sun .shift-date { color: #fca5a5; }
+    .shift-day.sat .shift-date { color: #93c5fd; }
+    .shift-rows { flex: 1; min-width: 0; }
+    .shift-line { font-size: 13px; color: #e5e7eb; line-height: 1.5; }
+    .shift-line.me { color: #93c5fd; font-weight: 700; }
+    .shift-free { font-size: 12px; color: #6ee7b7; }
+    .shift-closed { color: #fca5a5; font-weight: 700; }
+    .shift-full { color: #fcd34d; }
+    .shift-none { font-size: 13px; color: #9ca3af; margin-bottom: 8px; }
+    .shift-day-panel {
+      position: fixed; inset: 0; z-index: 1001; background: rgba(0,0,0,0.55);
+      display: flex; align-items: center; justify-content: center; padding: 16px;
+    }
+    .shift-day-box { max-height: 90vh; overflow-y: auto; }
+    .shift-warn { margin: 10px 0; font-size: 14px; font-weight: 700; color: #fcd34d; }
+    .shift-form { margin: 12px 0 4px; display: flex; flex-direction: column; gap: 10px; }
+    .shift-form-row { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+    .shift-form-row > span { flex: 0 0 40px; color: #9ca3af; }
+    .shift-form-row select {
+      font-size: 16px; padding: 6px 8px; border-radius: 8px; border: 1px solid #374151; background: #1f2937; color: #f9fafb;
+    }
+    .shift-busy { margin-top: 8px; font-size: 12px; color: #93c5fd; }
+
     /* エミュレータ接続中（localhost かつ ?emu=1 のときだけ。付与は先頭の module） */
     #emuBanner {
       position: fixed; top: 0; left: 0; right: 0; height: 26px; z-index: 99999;
@@ -4173,9 +4613,25 @@
       <button class="punch-btn" data-t="break_end" onclick="punchPress('break_end')" disabled>戻り</button>
       <button class="punch-btn" data-t="out" onclick="punchPress('out')" disabled>退勤</button>
     </div>
+    <!-- シフト（S-1）。打刻区分が office/direct で、シフトを使う店の人だけ（shiftShowButton が出す） -->
+    <button class="shift-open-btn" id="shiftBtn" style="display:none" onclick="openShift()">シフト</button>
     <!-- 打刻から60秒までの取り消し（記録しました の表示が10秒で消えたあとも、ここから取り消せる） -->
     <button class="punch-undo-mini" id="punchUndoMini" style="display:none" onclick="punchUndoLast()">取り消し</button>
     <div class="punch-warn" id="punchWarn" style="display:none"></div>
+  </div>
+  <!-- シフト（S-1）。当月・翌月の1日1行の一覧。日付をタップすると登録・変更・取消の画面 -->
+  <div class="shift-modal" id="shiftModal" style="display:none">
+    <div class="shift-box">
+      <div class="shift-head">
+        <span class="shift-title">📅 シフト</span>
+        <div class="shift-tabs" id="shiftTabs"></div>
+        <button class="shift-close" onclick="closeShift()">閉じる</button>
+      </div>
+      <div class="shift-body" id="shiftBody"></div>
+    </div>
+    <div class="shift-day-panel" id="shiftDayPanel" style="display:none">
+      <div class="punch-modal-box shift-day-box" id="shiftDayBox"></div>
+    </div>
   </div>
   <div id="map"></div>
   <div class="offline-badge" id="offlineBadge">📡 オフライン</div>

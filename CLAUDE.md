@@ -210,6 +210,20 @@ DM送付済みリスト（2025/1/23〜2026/11/19・91便。冊子時代の79便�
 - アルリットからの取り込み（2026-12 並走分）：`source:'arlit'`・ID `arlit_{uid}_{workDate}_{type}`・geo/inArea は null。勤怠の一覧では区分「アルリット」で位置の印を付けない。HM Cloud は給与に使わない（12月の給与はアルリット）。取り込み・取り消しは `scripts/import-arlit.mjs`（既定 dry-run・元データ CSV はリポジトリの外）。12/1〜12/11 の48件を 2026-12-12 に投入済み
 - 検証：`node scripts/verify-t1-punch.mjs`（純ロジック＋ルール。エミュレータ起動中）。index.html は `?emu=1` でエミュレータ確認（docs/local-dev.md 3-1）
 
+## シフト（S-1・2026-12 追加／2027年2月分から名古屋で運用）
+
+紙のシフト表（日付×号車×時間）の置き換え。社有車の予約表を兼ねるので、**車の二重予約を防ぐのが最重要**。
+- `shifts/{日付}_{メール}`：`branch・date・email(小文字)・mode(office/direct)・car(号車ID|null)・start・end("HH:MM")・by・updatedAt`。1人1日1件は doc ID で決まる
+- `shift_slots/{店}_{日付}_{号車}`：`branch・date・car・email`。1台1日1人の札。**本体と札は必ず同じ書き込みでそろえる**（rules で強制：札だけの作成・削除は拒否、札の update は管理者も含めて不可＝同時登録は後から届いた方が丸ごと失敗）
+- `shift_config/{店}`：`openFrom`（受付開始日）・`closedDays[]`（受付しない日）・`cars{id:{label, order, preferred(優先する人のメール), retired, retiredAt, stops[{from,to,memo}], stopDays[]}}`。`stopDays` は stops を日付に展開したもの（ルールは期間を順に調べられない）。**この doc が無い店は誰も登録できない**（京都）
+- 調査員（index.html・打刻区分 office/direct かつ `SHIFT_BRANCHES` の店）：当月と翌月・前日まで・受付開始日以降・受付する日・停止日/使用終了でない車。direct は号車なし、office は号車必須。取消は前日まで。当日は「店に連絡」
+- 優先する人（5号車＝奥山さん）は「優先」であって専用ではない。ほかの調査員も登録できる（画面の並びだけ変える）
+- 管理者（admin.html）：自店（全店扱いは全店）。代理は日付の制限なし・停止日/受付しない日も可・使用終了の車は不可。新しい代理登録は office/direct の人だけ、変更・取消は相手の打刻区分に関係なくできる（退職・区分変更で車が埋まったままにならないように）
+- 書き込みは index.html／admin.html ともトランザクション。サーバーで確定してから「登録しました」。電波が無い・15秒で確定しない → 「登録できていません」で、後から自動では送らない
+- テスト用アカウント（勤怠と同じ判定）の登録は管理画面の表と印刷に出さない（件数だけ出す）。印刷は A3 横1枚（6週の月でも）
+- 検証：`node scripts/verify-s1-shift.mjs`（純ロジック＋ルール。エミュレータ起動中・最初に全データを消す）。画面の確認用ダミーは `node scripts/seed-shift-emu.mjs`（Auth＋Firestore エミュレータ）→ `index.html?emu=1&authEmu=1`／`admin.html?emu=1&authEmu=1`
+- やらないこと（S-1）：予定と打刻の突き合わせ・承認・通知・社員/事務員のシフト
+
 ## 【C-3 保留・申し送り】survey_grids への areaCode 付与
 
 C-2（エリア別の周回リセット）にはグリッドの市区町村判定が要る。当初 ZENRIN reverse（ピンと同一経路）で
