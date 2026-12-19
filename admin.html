@@ -5371,10 +5371,38 @@
       }
       return out;
     }
-    // 印刷の文字の大きさ（pt）。1マスの高さ（mm）と、いちばん行の多いマスの行数から、はみ出さない大きさにする
-    function shPrintFontPt(cellMm, maxLines) {
-      const pt = (cellMm * 2.835) / (Math.max(maxLines, 1) * 1.3);
-      return Math.max(5, Math.min(9, Math.floor(pt * 10) / 10));
+    // ── 印刷（A3横1枚）の寸法（mm）。タイトル 12・曜日の行 7・余裕 6（ブラウザの丸めで2枚目に溢れないように）・日付の帯 5.5
+    const SH_PRINT_MM = { pageW: 420, pageH: 297, margin: 7, title: 12, head: 7, slack: 6, date: 5.5 };
+    // その月の印刷に出す行。全部のマスで同じ行の並びにする（号車の行がマスをまたいでそろう）
+    //   号車：使用終了の車は、その月に登録が残っている車だけ／設定に無い号車の登録（念のため）／直行：その月でいちばん多い日の人数（最低1行＝手書き用）
+    //   shifts はテスト用を除いたもの
+    function shPrintPlan(cfg, shifts, ym) {
+      const inM = shifts.filter(s => String(s.date).slice(0, 7) === ym);
+      const all = shCars(cfg);
+      const cars = all.filter(c => !c.retired || inM.some(s => s.car === c.id));
+      const known = new Set(all.map(c => c.id));
+      const unknown = [...new Set(inM.filter(s => s.car && !known.has(s.car)).map(s => s.car))].sort();
+      const perDay = {};
+      for (const s of inM) if (!s.car) perDay[s.date] = (perDay[s.date] || 0) + 1;
+      const directRows = Math.max(1, ...Object.values(perDay));
+      return { cars, unknown, directRows, rows: cars.length + unknown.length + directRows };
+    }
+    // 1マスの高さと、マスの中の1行の高さ（mm）。行はマスの高さいっぱいに均等に割る
+    function shPrintGeom(weeks, rows) {
+      const P = SH_PRINT_MM;
+      const usable = P.pageH - P.margin * 2 - P.title - P.head - P.slack;
+      const cellMm = Math.floor((usable / Math.max(weeks, 1)) * 10) / 10;
+      const rowMm = Math.floor(((cellMm - P.date) / Math.max(rows, 1)) * 100) / 100;
+      return { cellMm, rowMm };
+    }
+    // 号車・時間の文字（名前の6割。7〜11pt・0.5pt 刻み）
+    function shPrintSmallPt(namePt) { return Math.max(7, Math.min(11, Math.round(namePt * 0.6 * 2) / 2)); }
+    // 行の高さから決まる名前の文字の上限（pt・0.5pt 刻み・1割は余裕）。two＝時間を名前の下に出す
+    function shPrintMaxNamePt(rowMm, two) {
+      const rowPt = (rowMm * 72 / 25.4) * 0.9;
+      let F = Math.floor((rowPt / 1.15) * 2) / 2;
+      if (two) while (F > 5 && (F + shPrintSmallPt(F)) * 1.1 > rowPt) F -= 0.5;
+      return Math.max(5, F);
     }
     // ── ここまで S-1 シフト 管理 純ロジック
 
@@ -5493,6 +5521,59 @@
       }
       if (!forPrint) lines.push(`<div class="sh-line sh-add" onclick="shOpenEdit('${date}','')">＋直行</div>`);
       return { html: head + lines.join(""), lines: lines.length + 1 };
+    }
+
+    // 印刷の1マス：日付の帯＋号車の行（マスの高さいっぱいに均等）＋直行の行。登録が無い所は空白（手書きで足せるように）
+    function shPrintCellHtml(date, plan, shifts) {
+      if (date.slice(0, 7) !== shMonthYm) return "";
+      const closed = ((shCfg && shCfg.closedDays) || []).includes(date);
+      const day = shifts.filter(s => s.date === date);
+      const row = (car, s, note) => `<div class="shp-row${s ? " shp-filled" : ""}"><span class="shp-car">${escAttr(car)}</span><span class="shp-main">`
+        + (s ? `<span class="shp-name">${escAttr(shName(s.email))}</span><span class="shp-time">${shHM(s.start)}〜${shHM(s.end)}</span>`
+             : (note ? `<span class="shp-note">${note}</span>` : ""))
+        + `</span></div>`;
+      const out = [`<div class="shp-date"><b>${Number(date.slice(8, 10))}</b>${closed ? `<span class="shp-closed">受付なし</span>` : ""}</div>`];
+      for (const c of plan.cars) {
+        const s = day.find(x => x.car === c.id);
+        out.push(row(c.label, s, s ? "" : c.retired ? "使用終了" : c.stopDays.includes(date) ? "停止" : ""));
+      }
+      for (const id of plan.unknown) out.push(row(id + "号車", day.find(x => x.car === id), ""));
+      const direct = day.filter(s => !s.car).sort((a, b) => a.start.localeCompare(b.start));
+      for (let i = 0; i < plan.directRows; i++) out.push(row("直行", direct[i], ""));
+      return out.join("");
+    }
+    function shPrintTableHtml(cellMm, plan, shifts) {
+      const head = `<tr>${SH_WD.map((w, i) => `<th class="${i === 5 ? "sat" : i === 6 ? "sun" : ""}">${w}</th>`).join("")}</tr>`;
+      const body = shWeeks(shMonthYm).map(w => `<tr>${w.map((d, i) => {
+        const html = shPrintCellHtml(d, plan, shifts);
+        const inner = html ? `<div class="shp-cell" style="height:${Math.floor((cellMm - 0.4) * 10) / 10}mm">${html}</div>` : "";
+        return `<td class="${i === 5 ? "sat" : i === 6 ? "sun" : ""}${html ? "" : " out"}" style="height:${cellMm}mm">${inner}</td>`;
+      }).join("")}</tr>`).join("");
+      return `<table class="shp-table"><thead>${head}</thead><tbody>${body}</tbody></table>`;
+    }
+    // 文字の大きさを決める：その月の全マスで、はみ出さない一番大きい名前の文字を実際に並べて測る。
+    //   1行（号車・名前・時間）と2行（時間を名前の下）の両方で測り、名前が大きくなる方を使う
+    function shPrintFit(root, rowMm) {
+      const table = root.querySelector(".shp-table");
+      const filled = [...root.querySelectorAll(".shp-row.shp-filled")];
+      const setF = (F, two) => {
+        table.style.setProperty("--shF", F + "pt");
+        table.style.setProperty("--shf", shPrintSmallPt(F) + "pt");
+        table.classList.toggle("shp-two", two);
+      };
+      const ok = () => filled.every(r => {
+        const m = r.querySelector(".shp-main");
+        return m.scrollWidth <= m.clientWidth + 0.5 && m.scrollHeight <= r.clientHeight + 0.5;
+      });
+      const best = two => {
+        for (let F = Math.min(28, shPrintMaxNamePt(rowMm, two)); F > 6; F -= 0.5) { setF(F, two); if (ok()) return F; }
+        return 6;
+      };
+      const one = best(false), two = best(true);
+      const useTwo = two > one;
+      const F = Math.max(6, (useTwo ? two : one) - 0.5);   // 画面で測った値と印刷の丸めの違いを見込んで 0.5pt 下げる
+      setF(F, useTwo);
+      return { namePt: F, smallPt: shPrintSmallPt(F), two: useTwo };
     }
 
     function shTableHtml(forPrint, cellMm) {
@@ -5777,19 +5858,29 @@
     };
 
     // ── 印刷（A3横1枚）──
-    const SH_PRINT_PAGE_MM = { w: 420, h: 297, margin: 7 };
-    window.printShift = () => {
-      if (!shCfg) return;
+    // 印刷用の表を作って文字の大きさを決める（印刷の前に呼ぶ。PDF 出力の確認からも呼ぶ）
+    window.shPreparePrint = () => {
+      if (!shCfg) return null;
+      const shifts = shMonthShifts.filter(s => !shIsTest(s.email, (shDn.get(s.email) || {}).name));
+      const plan = shPrintPlan(shCfg, shifts, shMonthYm);
       const weeks = shWeeks(shMonthYm).length;
-      // タイトル 12mm・曜日の行 7mm・余裕 6mm（ブラウザの丸めで2枚目に溢れないように）
-      const usable = SH_PRINT_PAGE_MM.h - SH_PRINT_PAGE_MM.margin * 2 - 12 - 7 - 6;
-      const cellMm = Math.floor((usable / weeks) * 10) / 10;
+      const geom = shPrintGeom(weeks, plan.rows);
       const [y, m] = shMonthYm.split("-");
-      document.getElementById("shPrint").innerHTML =
-        `<div class="shp-title">${y}年${Number(m)}月 シフト（${escAttr(shBranch)}店）<span class="shp-sub">印刷 ${shToday()}</span></div>` + shTableHtml(true, cellMm);
+      const root = document.getElementById("shPrint");
+      root.innerHTML = `<div class="shp-title">${y}年${Number(m)}月 シフト（${escAttr(shBranch)}店）<span class="shp-sub">印刷 ${shToday()}</span></div>`
+        + shPrintTableHtml(geom.cellMm, plan, shifts);
+      root.classList.add("shp-measure");   // 画面の外に A3 の幅で出して測る
+      const fit = shPrintFit(root, geom.rowMm);
+      root.classList.remove("shp-measure");
       let st = document.getElementById("shPrintPage");
       if (!st) { st = document.createElement("style"); st.id = "shPrintPage"; document.head.appendChild(st); }
-      st.textContent = `@page { size: A3 landscape; margin: ${SH_PRINT_PAGE_MM.margin}mm; }`;
+      st.textContent = `@page { size: A3 landscape; margin: ${SH_PRINT_MM.margin}mm; }`;
+      return { weeks, rows: plan.rows, ...geom, ...fit };
+    };
+    window.printShift = () => {
+      if (!shCfg) return;
+      shPreparePrint();
+      const st = document.getElementById("shPrintPage");
       document.body.classList.add("sh-printing");
       const done = () => {
         document.body.classList.remove("sh-printing");
@@ -6973,13 +7064,20 @@
     .shp-sub { font-size:8pt; font-weight:400; color:#555; }
     .shp-table { width:100%; border-collapse:collapse; table-layout:fixed; color:#000; }
     .shp-table th { height:6mm; border:0.3mm solid #000; font-size:9pt; background:#eee; padding:0; }
-    .shp-table td { border:0.3mm solid #000; vertical-align:top; padding:0.6mm 1mm; overflow:hidden; }
+    .shp-table td { border:0.3mm solid #000; vertical-align:top; padding:0; overflow:hidden; }
     .shp-table td.out { background:#f4f4f4; }
-    .shp-table .sh-line { line-height:1.3; cursor:default; }
-    .shp-table .sh-car { color:#000; }
-    .shp-table .sh-free { color:#999; }
-    .shp-table .sh-stop { color:#000; }
-    .shp-table .sh-closed { color:#000; border-color:#000; }
+    #shPrint.shp-measure { display:block; position:absolute; left:-30000px; top:0; width:406mm; }
+    .shp-cell { display:flex; flex-direction:column; overflow:hidden; }
+    .shp-date { flex:0 0 5.5mm; display:flex; align-items:center; gap:2mm; padding:0 1mm; font-size:9pt; line-height:1; }
+    .shp-date b { font-size:10.5pt; }
+    .shp-closed { font-weight:700; border:0.3mm solid #000; padding:0.3mm 1mm; }
+    .shp-row { flex:1 1 0; min-height:0; display:flex; align-items:center; gap:1.2mm; padding:0 1mm; border-top:0.15mm solid #aaa; overflow:hidden; white-space:nowrap; }
+    .shp-car { flex:0 0 auto; min-width:3.1em; font-size:var(--shf, 9pt); color:#333; }
+    .shp-main { flex:1 1 auto; min-width:0; display:flex; align-items:baseline; gap:1.5mm; overflow:hidden; }
+    .shp-two .shp-main { flex-direction:column; align-items:flex-start; gap:0; }
+    .shp-name { font-size:var(--shF, 12pt); font-weight:700; line-height:1.1; }
+    .shp-time { font-size:var(--shf, 9pt); line-height:1.1; }
+    .shp-note { font-size:var(--shf, 9pt); font-weight:700; }
     @media print {
       body.sh-printing > *:not(#shPrint) { display:none !important; }
       body.sh-printing #shPrint { display:block !important; }

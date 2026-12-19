@@ -182,6 +182,8 @@ node scripts/seed-shift-emu.mjs     # 役・号車・見本の登録を入れる
 → http://localhost:8000/index.html?emu=1&authEmu=1 ／ http://localhost:8000/admin.html?emu=1&authEmu=1
 （パスワードはスクリプトの表示どおり。Auth エミュレータのトークンは本番の zenrin で通らないので、index.html の地図は出ない）
 ルールの権限は `node scripts/verify-t1-punch.mjs`（エミュレータ起動中）で通しで確かめられる。
+印刷（A3横1枚）の確認用に、2027年1月（5週）・2月（4週）・5月（6週）を毎日 4台＋直行2人で埋めてある（1/13 は受付しない日、2/10〜11 は 4号車が停止）。
+印刷画面はブラウザが固まりやすいので、PDF で見るときはヘッドレス Chrome の `Page.printToPDF`（`preferCSSPageSize:true`）で、`shPreparePrint()` を呼んで `body` に `sh-printing` を付けてから出す。
 
 ---
 

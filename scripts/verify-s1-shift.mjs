@@ -85,7 +85,7 @@ function testPure() {
     ["a", "o", "d1", "d2"], "その日の並び：号車順 → 直行は開始順");
 
   const A = cut("admin.html", "// ── ここから S-1 シフト 管理 純ロジック", "// ── ここまで S-1 シフト 管理 純ロジック",
-    ["shWeeks", "shExpandStops", "shCars", "shIsTest", "shWarnings", "shPrintFontPt"]);
+    ["shWeeks", "shExpandStops", "shCars", "shIsTest", "shWarnings", "shPrintPlan", "shPrintGeom", "shPrintSmallPt", "shPrintMaxNamePt"]);
   const feb = A.shWeeks("2027-02");
   eq([feb.length, feb[0][0], feb[3][6]], [4, "2027-02-01", "2027-02-28"], "月曜始まり：2027年2月は4週（2/1 が月曜）");
   const may = A.shWeeks("2027-05");
@@ -102,8 +102,15 @@ function testPure() {
     { date: "2027-02-01", car: "9", email: "old" }, { date: "2027-02-13", car: "7", email: "d" }], "2027-02-05", e => e),
     ["停止中の4号車に登録があります：2/10 b", "受付しない日に登録があります：2/11 c", "使用終了の9号車に登録があります：2/12 a", "設定に無い号車（7）の登録があります：2/13 d"],
     "先の登録の警告（使用終了・停止日・受付しない日・設定に無い車。過去は出さない）");
-  eq(A.shPrintFontPt(40, 8), 9, "印刷の文字：余裕があれば 9pt");
-  eq([A.shPrintFontPt(40, 12), A.shPrintFontPt(40, 20)], [7.2, 5], "印刷の文字：行が多いと小さく（下限 5pt）");
+  const pcfg = { cars: { "1": { label: "1号車", order: 1 }, "3": { label: "3号車", order: 2 }, "9": { label: "9号車", order: 9, retired: true } } };
+  const pp = A.shPrintPlan(pcfg, [{ date: "2027-02-03", car: null }, { date: "2027-02-03", car: null }, { date: "2027-02-04", car: null }, { date: "2027-03-01", car: "9" }], "2027-02");
+  eq([pp.cars.map(c => c.id), pp.unknown, pp.directRows, pp.rows], [["1", "3"], [], 2, 4], "印刷の行：使用終了の車は出さない／直行はいちばん多い日の人数");
+  eq(A.shPrintPlan(pcfg, [{ date: "2027-02-05", car: "9" }, { date: "2027-02-06", car: "7" }], "2027-02").rows, 5,
+    "印刷の行：その月に登録が残る使用終了の車・設定に無い車は出す／直行は登録が無くても1行");
+  eq([A.shPrintGeom(4, 6).cellMm, A.shPrintGeom(5, 6).cellMm, A.shPrintGeom(6, 6).cellMm], [64.5, 51.6, 43], "印刷の1マス：A3横の高さを週数で割る");
+  eq(A.shPrintGeom(5, 6).rowMm, 7.68, "印刷の1行：日付の帯を除いて行数で均等に割る");
+  eq([A.shPrintSmallPt(16), A.shPrintSmallPt(8), A.shPrintSmallPt(30)], [9.5, 7, 11], "号車・時間の文字：名前の6割（7〜11pt）");
+  eq([A.shPrintMaxNamePt(7.68, false), A.shPrintMaxNamePt(7.68, true)], [17, 10.5], "行の高さで決まる名前の上限（1行／2行）");
 }
 
 // ───────── 2. ルール（エミュレータ） ─────────

@@ -86,10 +86,11 @@ function shift(who, date, car, start = "09:00", end = "15:00") {
   }
   put(`punch_sites/${B}`, { lat: 35.126869, lng: 136.929306, radiusM: 100 });
   const dStop = addD(TODAY, 2), dClosed = addD(TODAY, 3);
-  put(`shift_config/${B}`, { openFrom: THIS_M + "-01", closedDays: [dClosed], cars: {
+  const closedFill = "2027-01-13", stopFill = ["2027-02-10", "2027-02-11"];   // 印刷の確認用（下の FILL）
+  put(`shift_config/${B}`, { openFrom: THIS_M + "-01", closedDays: [dClosed, closedFill], cars: {
     "1": { label: "1号車", order: 1, preferred: null, retired: false, retiredAt: "", stops: [], stopDays: [] },
     "3": { label: "3号車", order: 2, preferred: null, retired: false, retiredAt: "", stops: [], stopDays: [] },
-    "4": { label: "4号車", order: 3, preferred: null, retired: false, retiredAt: "", stops: [{ from: dStop, to: dStop, memo: "車検" }], stopDays: [dStop] },
+    "4": { label: "4号車", order: 3, preferred: null, retired: false, retiredAt: "", stops: [{ from: dStop, to: dStop, memo: "車検" }, { from: stopFill[0], to: stopFill[1], memo: "車検" }], stopDays: [dStop, ...stopFill] },
     "5": { label: "5号車", order: 4, preferred: R.ok.email, retired: false, retiredAt: "", stops: [], stopDays: [] } } });
   // 見本の登録（今月・翌月）
   shift(R.a, addD(TODAY, 1), "1");
@@ -98,22 +99,38 @@ function shift(who, date, car, start = "09:00", end = "15:00") {
   shift(R.b, addD(TODAY, 4), "3");
   shift(R.ts, addD(TODAY, 4), "1");   // テスト用：表・印刷には出ない（車は埋まっている）
   shift(R.a, TODAY, "1");             // 当日の登録（「店に連絡してください」の確認用）
-  // 2027年5月（6週ある月）を毎日埋める（A3横1枚の確認用。管理者の代理の扱いなので日付の制限なし）
-  for (let d = "2027-05-01"; d <= "2027-05-31"; d = addD(d, 1)) {
-    shift(R.a, d, "1"); shift(R.b, d, "3"); shift(R.ok, d, "4", "08:30", "16:00");
-    shift(R.ts, d, "5");
-    put(`shifts/${d}_${R.dr.email}`, { branch: B, date: d, email: R.dr.email, mode: "direct", car: null, start: "10:00", end: "15:00", by: R.ad.email }, ["updatedAt"]);
+  // 印刷（A3横1枚）の確認用：4週（2027年2月）・5週（2027年1月）・6週（2027年5月）の月を、毎日 4台＋直行2人で埋める。
+  //   名前は本番の名古屋の調査員の最長（空白込み5文字）に合わせる。管理者の代理の扱い（日付の制限なし）。
+  //   1/13 は受付しない日（登録なし）、2/10〜2/11 は 4号車が停止（4号車は空ける）
+  const FILL = [
+    { uid: "emu-fill-1", email: "emu-fill1@example.test", name: "山本 一郎", punchType: "office", order: 11 },
+    { uid: "emu-fill-2", email: "emu-fill2@example.test", name: "佐々木 花", punchType: "office", order: 12 },
+    { uid: "emu-fill-3", email: "emu-fill3@example.test", name: "中村 健太", punchType: "office", order: 13 },
+    { uid: "emu-fill-4", email: "emu-fill4@example.test", name: "小林 真理", punchType: "office", order: 14 },
+    { uid: "emu-fill-5", email: "emu-fill5@example.test", name: "高橋 三郎", punchType: "direct", order: 15 },
+    { uid: "emu-fill-6", email: "emu-fill6@example.test", name: "伊藤 由美", punchType: "direct", order: 16 },
+  ];
+  for (const f of FILL) {
+    await call(`http://${AUTH}/identitytoolkit.googleapis.com/v1/projects/${PROJECT}/accounts`, "POST",
+      { localId: f.uid, email: f.email, password: PASSWORD, displayName: f.name, emailVerified: true });
+    put(`displayNames/${f.email}`, { name: f.name, branch: B, order: f.order, punchType: f.punchType });
   }
-  await flush();
-  // 5号車はテスト用で埋まっている（表には出ない）→ 5月は「直行」をもう1人足して行を増やす
-  const extra = { key: "d2", uid: "emu-shift-d2", email: "emu-direct2@example.test", name: "直行 二郎", punchType: "direct", order: 9 };
-  await call(`http://${AUTH}/identitytoolkit.googleapis.com/v1/projects/${PROJECT}/accounts`, "POST",
-    { localId: extra.uid, email: extra.email, password: PASSWORD, displayName: extra.name, emailVerified: true });
-  put(`displayNames/${extra.email}`, { name: extra.name, branch: B, order: extra.order, punchType: "direct" });
-  for (let d = "2027-05-01"; d <= "2027-05-31"; d = addD(d, 1)) {
-    put(`shifts/${d}_${extra.email}`, { branch: B, date: d, email: extra.email, mode: "direct", car: null, start: "09:00", end: "17:45", by: R.ad.email }, ["updatedAt"]);
+  const fillShift = (f, d, car, start, end) => {
+    put(`shifts/${d}_${f.email}`, { branch: B, date: d, email: f.email, mode: f.punchType, car, start, end, by: R.ad.email }, ["updatedAt"]);
+    if (car) put(`shift_slots/${B}_${d}_${car}`, { branch: B, date: d, car, email: f.email });
+  };
+  for (const [from, to] of [["2027-01-01", "2027-01-31"], ["2027-02-01", "2027-02-28"], ["2027-05-01", "2027-05-31"]]) {
+    for (let d = from; d <= to; d = addD(d, 1)) {
+      if (d === closedFill) continue;
+      fillShift(FILL[0], d, "1", "09:00", "15:00");
+      fillShift(FILL[1], d, "3", "10:00", "16:30");
+      if (!stopFill.includes(d)) fillShift(FILL[2], d, "4", "08:30", "17:45");
+      fillShift(FILL[3], d, "5", "09:15", "15:15");
+      fillShift(FILL[4], d, null, "10:00", "15:00");
+      fillShift(FILL[5], d, null, "09:00", "17:45");
+    }
   }
   await flush();
   console.log("入れました（パスワードはすべて " + PASSWORD + "）");
-  for (const r of [...ROLES, extra]) console.log(`  ${r.name.padEnd(10, "　")} ${r.email}${r.admin ? "（管理者）" : ""}`);
+  for (const r of [...ROLES, ...FILL]) console.log(`  ${r.name.padEnd(10, "　")} ${r.email}${r.admin ? "（管理者）" : ""}`);
 })().catch(e => { console.error(e.message); process.exit(1); });
