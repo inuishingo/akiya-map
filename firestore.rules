@@ -399,10 +399,13 @@ service cloud.firestore {
     function shiftDayStart(date) {
       return timestamp.date(int(date[0:4]), int(date[5:7]), int(date[8:10])) - duration.value(9, 'h');
     }
-    // 当月か翌月まで（JST）
-    function shiftMonthOk(date) {
+    // 基準の月とその翌月まで（JST）。基準の月＝当月と受付開始日（openFrom）の月のうち遅い方（index.html の shiftMonths と同じ）。
+    //   例：openFrom 2027-01-01 なら 12月中は 1月・2月、1月も 1月・2月、2月は 2月・3月まで。下限は openFrom と「前日まで」で決まる
+    function shiftMonthOk(cfg, date) {
       let t = request.time + duration.value(9, 'h');
-      return int(date[0:4]) * 12 + int(date[5:7]) <= t.year() * 12 + t.month() + 1;
+      let cur = t.year() * 12 + t.month();
+      let open = int(cfg.openFrom[0:4]) * 12 + int(cfg.openFrom[5:7]);
+      return int(date[0:4]) * 12 + int(date[5:7]) <= (open > cur ? open : cur) + 1;
     }
     function shiftDocOk(d, id) {
       return d.keys().hasOnly(['branch', 'date', 'email', 'mode', 'car', 'start', 'end', 'by', 'updatedAt'])
@@ -434,12 +437,12 @@ service cloud.firestore {
             && cfg.cars[d.car].get('retired', false) != true
             && !(d.date in cfg.cars[d.car].get('stopDays', [])));
     }
-    // 調査員本人だけにかかる日付の条件：受付開始日以降・受付する日・前日まで・当月か翌月
+    // 調査員本人だけにかかる日付の条件：受付開始日以降・受付する日・前日まで・基準の月とその翌月
     function shiftDateSelfOk(cfg, date) {
       return date >= cfg.openFrom
         && !(date in cfg.get('closedDays', []))
         && request.time < shiftDayStart(date)
-        && shiftMonthOk(date);
+        && shiftMonthOk(cfg, date);
     }
     // 号車ありなら、書き込みのあとに自分の札がある（新しく作る札か、もともと持っている札）
     function shiftNewSlotOk(d) {

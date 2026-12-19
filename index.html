@@ -1314,21 +1314,24 @@
     function shiftWeekday(ymd) { return new Date(ymd + "T00:00:00Z").getUTCDay(); }
     function shiftMD(ymd) { return Number(ymd.slice(5, 7)) + "/" + Number(ymd.slice(8, 10)) + "（" + SHIFT_WD[shiftWeekday(ymd)] + "）"; }
     function shiftHM(s) { return String(s || "").replace(/^0(\d)/, "$1"); }   // "09:00" → "9:00"
-    // 調査員の画面に出す月：当月と翌月（JST）
-    function shiftMonths(nowMs) {
+    // 調査員が登録できる月：基準の月とその翌月（JST）。基準の月＝当月と受付開始日（openFrom）の月のうち遅い方
+    //   （rules の shiftMonthOk と同じ）。例：openFrom 2027-01-01 なら 12月中は 1月・2月、1月も 1月・2月、2月は 2月・3月
+    function shiftMonths(cfg, nowMs) {
       const cur = shiftYmd(nowMs).slice(0, 7);
-      return [cur, shiftAddMonth(cur, 1)];
+      const open = String((cfg && cfg.openFrom) || "").slice(0, 7);
+      const base = open > cur ? open : cur;
+      return [base, shiftAddMonth(base, 1)];
     }
     // 受付開始前の月の案内（openFrom から作る）
     function shiftOpenMessage(openFrom) { return Number(String(openFrom).slice(5, 7)) + "月分から受付します"; }
     // 調査員本人がその日を登録・変更できるか（rules の shiftDateSelfOk と同じ条件）。
-    //   why：past（過去）/ today（当日）/ before（受付開始前）/ far（翌々月以降）/ closed（受付しない日）
+    //   why：past（過去）/ today（当日）/ before（受付開始前）/ far（基準の月の翌々月以降）/ closed（受付しない日）
     function shiftDayState(cfg, date, nowMs) {
       const today = shiftYmd(nowMs);
       if (date < today) return { ok: false, why: "past" };
       if (date === today) return { ok: false, why: "today" };
       if (!cfg || !cfg.openFrom || date < cfg.openFrom) return { ok: false, why: "before" };
-      if (date.slice(0, 7) > shiftAddMonth(today.slice(0, 7), 1)) return { ok: false, why: "far" };
+      if (date.slice(0, 7) > shiftMonths(cfg, nowMs)[1]) return { ok: false, why: "far" };
       if ((cfg.closedDays || []).includes(date)) return { ok: false, why: "closed" };
       return { ok: true, why: "" };
     }
@@ -1360,10 +1363,9 @@
       if (keepCar && options.some(o => o.id === keepCar)) selected = keepCar;
       return { options, selected };
     }
-    // シフト画面に出す月：当月・翌月のうち、受付開始（openFrom）の月より前でない月
+    // シフト画面に出す月：登録できる2か月（基準の月とその翌月）。設定が無い店は出さない
     function shiftVisibleMonths(cfg, nowMs) {
-      const open = String((cfg && cfg.openFrom) || "").slice(0, 7);
-      return shiftMonths(nowMs).filter(ym => !open || ym >= open);
+      return (cfg && cfg.openFrom) ? shiftMonths(cfg, nowMs) : [];
     }
     // 最初に開く月：本人がまだ登録できる日がある一番早い月（どの月にも無ければ出す月の先頭）
     function shiftFirstMonth(cfg, nowMs, months) {
@@ -1392,7 +1394,7 @@
     // ── ここまで S-1 シフト 純ロジック ──
 
     let shiftCfg = null;       // shift_config/{店}（無ければ null＝この店はまだ使えない）
-    let shiftList = [];        // 当月・翌月の shifts（自店）
+    let shiftList = [];        // 登録できる2か月の shifts（自店）
     let shiftMonth = null;     // 表示中の月 "YYYY-MM"
     let shiftDate = null;      // 開いている日
     let shiftPickMonth = false; // 開いた直後（読み込んだら、登録できる一番早い月を選ぶ）
@@ -1434,20 +1436,21 @@
     };
     window.shiftSetMonth = (ym) => { shiftMonth = ym; renderShift(); };
 
-    // 設定と当月・翌月の登録をサーバーから読む（読めなければ案内だけ出す。古い表は出さない）
+    // 設定と、登録できる2か月（基準の月とその翌月）の登録をサーバーから読む（読めなければ案内だけ出す。古い表は出さない）。
+    //   基準の月は設定の受付開始日で決まるので、設定を先に読む
     async function loadShifts() {
       const gen = ++shiftLoadGen;
-      const [m0, m1] = shiftMonths(Date.now());
       renderShiftTabs();
       shiftSetBody(`<div class="shift-msg">読み込み中…</div>`);
       try {
-        const [cs, ss] = await Promise.all([
-          getDocFromServer(doc(db, "shift_config", punchBranch)),
-          getDocs(query(collection(db, "shifts"), where("branch", "==", punchBranch),
-            where("date", ">=", m0 + "-01"), where("date", "<=", m1 + "-31"))),
-        ]);
+        const cs = await getDocFromServer(doc(db, "shift_config", punchBranch));
         if (gen !== shiftLoadGen) return;
-        shiftCfg = cs.exists() ? cs.data() : null;
+        const cfg = cs.exists() ? cs.data() : null;
+        const [m0, m1] = shiftMonths(cfg, Date.now());
+        const ss = await getDocs(query(collection(db, "shifts"), where("branch", "==", punchBranch),
+          where("date", ">=", m0 + "-01"), where("date", "<=", m1 + "-31")));
+        if (gen !== shiftLoadGen) return;
+        shiftCfg = cfg;
         shiftList = ss.docs.map(d => d.data());
         const months = shiftVisibleMonths(shiftCfg, Date.now());
         if (shiftPickMonth || !months.includes(shiftMonth)) shiftMonth = shiftFirstMonth(shiftCfg, Date.now(), months);
@@ -1474,7 +1477,7 @@
     function renderShift() {
       renderShiftTabs();
       if (!shiftCfg) { shiftSetBody(`<div class="shift-msg">この店のシフトはまだ使えません。</div>`); return; }
-      if (!shiftMonth || !shiftVisibleMonths(shiftCfg, Date.now()).includes(shiftMonth)) {   // 当月・翌月とも受付開始前
+      if (!shiftMonth || !shiftVisibleMonths(shiftCfg, Date.now()).includes(shiftMonth)) {   // 受付開始日が設定されていない
         shiftSetBody(`<div class="shift-msg">${escHtml(shiftOpenMessage(shiftCfg.openFrom))}</div>`);
         return;
       }
@@ -1551,7 +1554,7 @@
         today: "当日の登録・変更・取消は、店に連絡してください。",
         past: "過ぎた日は登録・変更できません。",
         before: shiftOpenMessage(shiftCfg.openFrom || ""),
-        far: "登録できるのは翌月分までです。",
+        far: "この月はまだ登録できません。",
         closed: "この日は受付していません。",
       };
       // ボタンは1行（左に「閉じる」、右ほど主な操作：閉じる｜取り消す｜登録する・変更する）
@@ -4602,7 +4605,7 @@
     .shift-form-row > span { flex: 0 0 40px; color: #9ca3af; }
     .shift-form-col { display: flex; flex-direction: column; gap: 6px; font-size: 14px; }
     .shift-form-lbl { color: #9ca3af; }
-    .shift-cars { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 8px; }
+    .shift-cars { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }   /* 1段に2台・同じ幅（空きが少なくても2列のまま詰める） */
     .shift-car {
       padding: 14px 6px; border-radius: 10px; border: 2px solid #374151; background: #1f2937; color: #f9fafb;
       font-size: 17px; font-weight: 700; font-family: inherit; cursor: pointer;
@@ -4670,7 +4673,7 @@
     <button class="punch-undo-mini" id="punchUndoMini" style="display:none" onclick="punchUndoLast()">取り消し</button>
     <div class="punch-warn" id="punchWarn" style="display:none"></div>
   </div>
-  <!-- シフト（S-1）。当月・翌月の1日1行の一覧。日付をタップすると登録・変更・取消の画面 -->
+  <!-- シフト（S-1）。登録できる2か月（基準の月とその翌月）の1日1行の一覧。日付をタップすると登録・変更・取消の画面 -->
   <div class="shift-modal" id="shiftModal" style="display:none">
     <div class="shift-box">
       <div class="shift-head">

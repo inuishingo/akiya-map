@@ -12,7 +12,7 @@
  *
  * ※ 書き込み先は 127.0.0.1 のエミュレータだけ。本番には触れない。
  * ※ 2 は最初にエミュレータの Firestore を全部消してから始める（verify-t1-punch.mjs と同じ）。
- * ※ 本人の登録は「当月と翌月・前日まで」なので、日付は実行した日（JST）から作る。受付開始日（openFrom）は今月の1日にして試す。
+ * ※ 本人の登録は「基準の月とその翌月・前日まで」なので、日付は実行した日（JST）から作る。受付開始日（openFrom）は今月の1日にして試す。
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -45,8 +45,13 @@ function testPure() {
     ["shiftYmd", "shiftAddMonth", "shiftMonthDays", "shiftMonths", "shiftOpenMessage", "shiftDayState", "shiftCanSelfCancel",
      "shiftCars", "shiftFreeCars", "shiftCarOptions", "shiftDefaultTimes", "shiftDayRows", "shiftTimeOptions", "shiftMD",
      "shiftVisibleMonths", "shiftFirstMonth"]);
-  eq(M.shiftMonths(J("2026-12-31T23:59:00")), ["2026-12", "2027-01"], "当月と翌月（年またぎ）");
-  eq(M.shiftMonths(J("2027-01-01T00:00:00")), ["2027-01", "2027-02"], "JST の 1/1 0:00 で月が変わる");
+  const o1 = { openFrom: "2026-11-01" }, o2 = { openFrom: "2027-01-01" };
+  eq(M.shiftMonths(o1, J("2026-12-31T23:59:00")), ["2026-12", "2027-01"], "受付開始が過去なら当月と翌月（年またぎ）");
+  eq(M.shiftMonths(o1, J("2027-01-01T00:00:00")), ["2027-01", "2027-02"], "JST の 1/1 0:00 で月が変わる");
+  eq(M.shiftMonths(o2, J("2026-12-19T10:00:00")), ["2027-01", "2027-02"], "受付開始 1/1：12月中は1月と2月");
+  eq(M.shiftMonths(o2, J("2027-01-05T10:00:00")), ["2027-01", "2027-02"], "受付開始 1/1：1月は1月と2月");
+  eq(M.shiftMonths(o2, J("2027-02-01T00:00:00")), ["2027-02", "2027-03"], "受付開始 1/1：2月は2月と3月");
+  eq(M.shiftMonths(null, J("2026-12-19T10:00:00")), ["2026-12", "2027-01"], "設定が無ければ当月と翌月");
   eq(M.shiftMonthDays("2027-02").length, 28, "2027年2月は28日");
   eq(M.shiftOpenMessage("2027-02-01"), "2月分から受付します", "受付開始前の案内は openFrom から作る");
   eq(M.shiftMD("2027-02-03"), "2/3（水）", "日付の表示（水曜）");
@@ -59,7 +64,8 @@ function testPure() {
   eq(M.shiftDayState(cfg, "2027-01-31", now).why, "before", "受付開始前（1月）は不可");
   eq(M.shiftDayState(cfg, "2027-02-03", now), { ok: true, why: "" }, "翌月の受付する日（水曜も可）");
   eq(M.shiftDayState(cfg, "2027-02-11", now).why, "closed", "受付しない日は不可");
-  eq(M.shiftDayState(cfg, "2027-03-01", now).why, "far", "翌々月は不可");
+  eq(M.shiftDayState(cfg, "2027-03-01", now).ok, true, "受付開始が翌月（2月）なら、1月のうちに3月分も可（基準の月＝2月）");
+  eq(M.shiftDayState(cfg, "2027-04-01", now).why, "far", "基準の月の翌々月（4月）は不可");
   eq(M.shiftDayState(cfg, "2027-01-21", J("2027-01-20T23:59:59")).ok, false, "前日の 23:59 でも受付開始前は不可");
   eq(M.shiftDayState(cfg, "2027-02-01", J("2027-01-31T23:59:00")).ok, true, "前日の 23:59 まで登録できる");
   eq(M.shiftDayState(cfg, "2027-02-01", J("2027-02-01T00:00:00")).why, "today", "その日の 0:00（JST）から当日扱い");
@@ -80,13 +86,23 @@ function testPure() {
   eq(M.shiftCarOptions(no5, "okuyama@hm.com", null).selected, null, "優先する人でも、自分の車が埋まっていれば未選択");
   // 出す月・最初に開く月（openFrom 2027-01-01＝本番の名古屋と同じ）
   const c1 = { openFrom: "2027-01-01", closedDays: [], cars: cfg.cars };
-  eq(M.shiftVisibleMonths(c1, J("2026-12-19T10:00:00")), ["2027-01"], "年末：受付開始前の12月は出さない（1月だけ）");
-  eq(M.shiftFirstMonth(c1, J("2026-12-19T10:00:00"), ["2027-01"]), "2027-01", "年末：1月が最初に開く");
+  eq(M.shiftVisibleMonths(c1, J("2026-12-19T10:00:00")), ["2027-01", "2027-02"], "年末：受付開始前の12月は出さず、1月と2月");
+  eq(M.shiftFirstMonth(c1, J("2026-12-19T10:00:00"), ["2027-01", "2027-02"]), "2027-01", "年末：1月が最初に開く");
+  const dec = J("2026-12-19T10:00:00");
+  eq([M.shiftDayState(c1, "2027-01-05", dec).ok, M.shiftDayState(c1, "2027-02-26", dec).ok], [true, true], "12月に1月分・2月分を登録できる");
+  eq(M.shiftDayState(c1, "2026-12-25", dec).why, "before", "12月に12月分は不可（受付開始前）");
+  eq(M.shiftDayState(c1, "2027-03-01", dec).why, "far", "12月に3月分は不可");
+  const jan = J("2027-01-05T10:00:00");
+  eq([M.shiftDayState(c1, "2027-01-06", jan).ok, M.shiftDayState(c1, "2027-02-28", jan).ok, M.shiftDayState(c1, "2027-03-01", jan).why],
+    [true, true, "far"], "1月に入ったら1月分・2月分は可、3月分は不可");
+  eq([M.shiftDayState(c1, "2027-03-31", J("2027-02-02T10:00:00")).ok, M.shiftDayState(c1, "2027-04-01", J("2027-02-02T10:00:00")).why],
+    [true, "far"], "2月に入ったら3月分まで（4月分は不可）");
   eq(M.shiftVisibleMonths(c1, J("2027-01-05T10:00:00")), ["2027-01", "2027-02"], "1月に入ったら1月と2月");
   eq(M.shiftFirstMonth(c1, J("2027-01-05T10:00:00"), ["2027-01", "2027-02"]), "2027-01", "当月に登録できる日があれば当月から");
   eq(M.shiftFirstMonth(c1, J("2027-01-31T10:00:00"), ["2027-01", "2027-02"]), "2027-02", "月末日（当月にもう登録できる日がない）は翌月から");
   eq(M.shiftFirstMonth({ ...c1, closedDays: ["2027-01-31"] }, J("2027-01-30T10:00:00"), ["2027-01", "2027-02"]), "2027-02", "残りが受付しない日だけでも翌月から");
-  eq(M.shiftVisibleMonths({ ...c1, openFrom: "2027-03-01" }, J("2027-01-05T10:00:00")), [], "当月・翌月とも受付開始前なら出す月なし（案内だけ）");
+  eq(M.shiftVisibleMonths({ ...c1, openFrom: "2027-03-01" }, J("2027-01-05T10:00:00")), ["2027-03", "2027-04"], "受付開始がもっと先なら、その月と翌月");
+  eq(M.shiftVisibleMonths({ closedDays: [], cars: {} }, J("2027-01-05T10:00:00")), [], "受付開始日が無い設定なら出す月なし（案内だけ）");
   eq(M.shiftDefaultTimes(null), { start: "09:00", end: "15:00" }, "時刻の初回の初期値 9:00〜15:00");
   eq(M.shiftDefaultTimes({ start: "08:30", end: "17:15" }), { start: "08:30", end: "17:15" }, "前回登録した時刻");
   eq(M.shiftDefaultTimes({ start: "17:00", end: "09:00" }), { start: "09:00", end: "15:00" }, "おかしい前回値は使わない");
@@ -318,6 +334,19 @@ async function testRules() {
   deny(await register(U.s1, U.s1, early, "1"), "受付開始日（openFrom）より前");
   allow(await register(U.an, U.s1, early, "1"), "受付開始日より前でも管理者の代理はできる");
   await seed(`shift_config/${B}`, cfg);
+  // 受付開始が来月（いまの名古屋＝12月に受付開始 1/1 と同じ形）：基準の月は来月 → 来月と再来月まで
+  console.log("  -- 受付開始が来月のとき（基準の月＝来月）");
+  await seed(`shift_config/${B}`, { ...cfg, openFrom: NEXT_M + "-01" });
+  const M2 = addM(THIS_M, 2) + "-05", M3 = addM(THIS_M, 3) + "-05", NM = NEXT_M + "-20";
+  allow(await register(U.dr, U.dr, NM, null), "来月分を登録できる");
+  allow(await register(U.dr, U.dr, M2, null), "再来月分も登録できる（基準の月の翌月）");
+  deny(await register(U.dr, U.dr, M3, null), "その次の月は登録できない");
+  const thisDay = addD(TODAY, 1);
+  if (ym(thisDay) === THIS_M) deny(await register(U.dr, U.dr, thisDay, null), "今月分は登録できない（受付開始前）");
+  allow(await cancel(U.dr, U.dr, M2, null), "再来月分の取消もできる");
+  await commit(OWNER, [{ del: shiftP(NM, U.dr.email) }]);
+  await seed(`shift_config/${B}`, cfg);
+  deny(await register(U.dr, U.dr, M2, null), "受付開始が過去（今月）に戻すと、再来月分は登録できない");
 
   console.log("  -- 本人の変更・取消");
   allow(await commit(U.s1.token, [{ set: shiftP(D1, U.s1.email), data: shiftData(U.s1, D1, "1", { start: "08:30" }), now: ["updatedAt"] }]), "自分の時刻を変える（号車そのまま）");
