@@ -107,6 +107,7 @@ function testPure() {
   eq(M.shiftDefaultTimes({ start: "08:30", end: "17:15" }), { start: "08:30", end: "17:15" }, "前回登録した時刻");
   eq(M.shiftDefaultTimes({ start: "17:00", end: "09:00" }), { start: "09:00", end: "15:00" }, "おかしい前回値は使わない");
   eq([M.shiftTimeOptions()[0], M.shiftTimeOptions()[1], M.shiftTimeOptions().slice(-1)[0]], ["06:00", "06:15", "22:00"], "15分刻み");
+  eq(["07:00", "14:00"].map(x => M.shiftTimeOptions().includes(x)), [true, true], "時間の選択肢に 7:00〜14:00 が含まれる");
   eq(M.shiftDayRows(cfg, "2027-02-03", [
     { date: "2027-02-03", car: null, start: "10:00", email: "d2" }, { date: "2027-02-03", car: "5", start: "09:00", email: "o" },
     { date: "2027-02-03", car: "1", start: "09:00", email: "a" }, { date: "2027-02-03", car: null, start: "08:00", email: "d1" }]).map(s => s.email),

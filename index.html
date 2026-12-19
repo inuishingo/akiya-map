@@ -1499,6 +1499,7 @@
         let free;
         if (closed.has(date)) free = `<span class="shift-closed">受付なし</span>`;
         else if (date < shiftCfg.openFrom || date < today) free = "";   // 過去の日は空きを出さない
+        else if (punchMode === "direct") free = "";   // 直行の人は車を使わないので、空き号車の行を出さない
         else {
           const f = shiftFreeCars(shiftCfg, date, shiftList);
           free = f.length ? `空き：${escHtml(f.map(c => c.label).join("・"))}` : `<span class="shift-full">空き号車なし</span>`;
@@ -1570,7 +1571,7 @@
         const cs = document.getElementById("shiftStartSel"), ce = document.getElementById("shiftEndSel");
         const times = (cs && ce) ? { start: cs.value, end: ce.value }
           : (mine ? { start: mine.start, end: mine.end } : shiftDefaultTimes(shiftReadLast()));
-        let carHtml = `<div class="shift-form-row"><span>号車</span><b>直行（号車なし）</b></div>`;
+        let carHtml = `<div class="shift-direct">直行</div>`;   // 直行の人は号車の欄を出さない
         let canSave = true;
         if (punchMode === "office") {
           const others = shiftList.filter(s => !(s.email === punchEmail && s.date === date));
@@ -4605,6 +4606,7 @@
     .shift-form-row > span { flex: 0 0 40px; color: #9ca3af; }
     .shift-form-col { display: flex; flex-direction: column; gap: 6px; font-size: 14px; }
     .shift-form-lbl { color: #9ca3af; }
+    .shift-direct { font-size: 16px; font-weight: 700; color: #93c5fd; }
     .shift-cars { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }   /* 1段に2台・同じ幅（空きが少なくても2列のまま詰める） */
     .shift-car {
       padding: 14px 6px; border-radius: 10px; border: 2px solid #374151; background: #1f2937; color: #f9fafb;
