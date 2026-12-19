@@ -43,7 +43,8 @@ function testPure() {
   console.log("\n[1] 純ロジック（index.html / admin.html から抜き出して実行）");
   const M = cut("index.html", "// ── ここから S-1 シフト 純ロジック", "// ── ここまで S-1 シフト 純ロジック",
     ["shiftYmd", "shiftAddMonth", "shiftMonthDays", "shiftMonths", "shiftOpenMessage", "shiftDayState", "shiftCanSelfCancel",
-     "shiftCars", "shiftFreeCars", "shiftCarOptions", "shiftDefaultTimes", "shiftDayRows", "shiftTimeOptions", "shiftMD"]);
+     "shiftCars", "shiftFreeCars", "shiftCarOptions", "shiftDefaultTimes", "shiftDayRows", "shiftTimeOptions", "shiftMD",
+     "shiftVisibleMonths", "shiftFirstMonth"]);
   eq(M.shiftMonths(J("2026-12-31T23:59:00")), ["2026-12", "2027-01"], "当月と翌月（年またぎ）");
   eq(M.shiftMonths(J("2027-01-01T00:00:00")), ["2027-01", "2027-02"], "JST の 1/1 0:00 で月が変わる");
   eq(M.shiftMonthDays("2027-02").length, 28, "2027年2月は28日");
@@ -66,15 +67,26 @@ function testPure() {
   eq(M.shiftCars(cfg).map(c => c.id), ["1", "3", "4", "5", "9"], "号車は並び順");
   const sh = [{ date: "2027-02-10", car: "1", email: "a@x" }];
   eq(M.shiftFreeCars(cfg, "2027-02-10", sh).map(c => c.id), ["3", "5"], "空き号車：使っている・停止日・使用終了を除く");
-  const nameOf = e => ({ "okuyama@hm.com": "奥山 憲史" })[e] || e;
   const free = M.shiftFreeCars(cfg, "2027-02-03", []);
-  eq(M.shiftCarOptions(free, "okuyama@hm.com", nameOf, null), { options: [{ id: "5", text: "5号車" }, { id: "1", text: "1号車" }, { id: "3", text: "3号車" }, { id: "4", text: "4号車" }], selected: "5" },
-    "優先する人には、優先の車を先頭に出して最初から選ぶ");
-  eq(M.shiftCarOptions(free, "a@x", nameOf, null), { options: [{ id: "1", text: "1号車" }, { id: "3", text: "3号車" }, { id: "4", text: "4号車" }, { id: "5", text: "5号車（奥山さん優先）" }], selected: "1" },
-    "ほかの人には、優先の車を最後に「（奥山さん優先）」で出す");
+  const allCars = [{ id: "1", text: "1号車" }, { id: "3", text: "3号車" }, { id: "4", text: "4号車" }, { id: "5", text: "5号車" }];
+  eq(M.shiftCarOptions(free, "okuyama@hm.com", null), { options: allCars, selected: "5" },
+    "優先する人：号車の順のまま、自分の車が空いていれば最初から選ぶ");
+  eq(M.shiftCarOptions(free, "a@x", null), { options: allCars, selected: null },
+    "ほかの人：号車の順・「（奥山さん優先）」は出さない・最初は未選択");
   const only5 = M.shiftFreeCars(cfg, "2027-02-03", [{ date: "2027-02-03", car: "1" }, { date: "2027-02-03", car: "3" }, { date: "2027-02-03", car: "4" }]);
-  eq(M.shiftCarOptions(only5, "a@x", nameOf, null), { options: [{ id: "5", text: "5号車（奥山さん優先）" }], selected: null }, "優先の車しか空いていないときは最初は選ばない（選べば登録できる）");
-  eq(M.shiftCarOptions(free, "okuyama@hm.com", nameOf, "3").selected, "3", "変更のときは今の車を選んだ状態");
+  eq(M.shiftCarOptions(only5, "a@x", null), { options: [{ id: "5", text: "5号車" }], selected: null }, "優先の車しか空いていなくても最初は未選択（選べば登録できる）");
+  eq(M.shiftCarOptions(free, "okuyama@hm.com", "3").selected, "3", "変更のときは今の車を選んだ状態");
+  const no5 = M.shiftFreeCars(cfg, "2027-02-03", [{ date: "2027-02-03", car: "5" }]);
+  eq(M.shiftCarOptions(no5, "okuyama@hm.com", null).selected, null, "優先する人でも、自分の車が埋まっていれば未選択");
+  // 出す月・最初に開く月（openFrom 2027-01-01＝本番の名古屋と同じ）
+  const c1 = { openFrom: "2027-01-01", closedDays: [], cars: cfg.cars };
+  eq(M.shiftVisibleMonths(c1, J("2026-12-19T10:00:00")), ["2027-01"], "年末：受付開始前の12月は出さない（1月だけ）");
+  eq(M.shiftFirstMonth(c1, J("2026-12-19T10:00:00"), ["2027-01"]), "2027-01", "年末：1月が最初に開く");
+  eq(M.shiftVisibleMonths(c1, J("2027-01-05T10:00:00")), ["2027-01", "2027-02"], "1月に入ったら1月と2月");
+  eq(M.shiftFirstMonth(c1, J("2027-01-05T10:00:00"), ["2027-01", "2027-02"]), "2027-01", "当月に登録できる日があれば当月から");
+  eq(M.shiftFirstMonth(c1, J("2027-01-31T10:00:00"), ["2027-01", "2027-02"]), "2027-02", "月末日（当月にもう登録できる日がない）は翌月から");
+  eq(M.shiftFirstMonth({ ...c1, closedDays: ["2027-01-31"] }, J("2027-01-30T10:00:00"), ["2027-01", "2027-02"]), "2027-02", "残りが受付しない日だけでも翌月から");
+  eq(M.shiftVisibleMonths({ ...c1, openFrom: "2027-03-01" }, J("2027-01-05T10:00:00")), [], "当月・翌月とも受付開始前なら出す月なし（案内だけ）");
   eq(M.shiftDefaultTimes(null), { start: "09:00", end: "15:00" }, "時刻の初回の初期値 9:00〜15:00");
   eq(M.shiftDefaultTimes({ start: "08:30", end: "17:15" }), { start: "08:30", end: "17:15" }, "前回登録した時刻");
   eq(M.shiftDefaultTimes({ start: "17:00", end: "09:00" }), { start: "09:00", end: "15:00" }, "おかしい前回値は使わない");

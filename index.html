@@ -804,7 +804,7 @@
       // バーの高さを上端固定の帯へ渡す（折り返しで高さが変わっても追従する）
       const setH = () => document.documentElement.style.setProperty("--punch-h", bar.offsetHeight + "px");
       if (!window.__punchBarRO && typeof ResizeObserver === "function") {
-        window.__punchBarRO = new ResizeObserver(() => { if (bar.style.display !== "none") setH(); });
+        window.__punchBarRO = new ResizeObserver(() => { if (bar.style.display !== "none") { setH(); punchFitStatus(); } });
         window.__punchBarRO.observe(bar);
       }
       setH();
@@ -1163,6 +1163,7 @@
       document.getElementById("punchUndoText").textContent = text;
       el.style.display = "flex";
       document.getElementById("punchUndoMini").style.display = "";
+      shiftShowButton();   // 取り消しを出している間（60秒）はシフトのボタンを隠す（打刻バーを1段に保つ）
       punchToastTimer = setTimeout(() => { punchToastTimer = null; el.style.display = "none"; },
                                    Math.min(PUNCH_TOAST_MS, Math.max(0, until - Date.now())));
       punchUndoTimer = setTimeout(hidePunchUndo, Math.max(0, until - Date.now()));
@@ -1175,6 +1176,7 @@
       if (el) el.style.display = "none";
       const mini = document.getElementById("punchUndoMini");
       if (mini) mini.style.display = "none";
+      shiftShowButton();
     }
     window.punchUndoLast = async () => {
       const u = punchUndo;
@@ -1237,6 +1239,15 @@
       return false;
     }
 
+    // 打刻バーの状態の文字（「退勤済み 9:00〜17:45」など）が幅に入らないときは、10px まで小さくする（バーを2段にしない）
+    function punchFitStatus() {
+      const el = document.getElementById("punchStatus");
+      if (!el || !el.offsetParent) return;
+      el.style.fontSize = "";
+      let px = parseFloat(getComputedStyle(el).fontSize) || 13;
+      while (el.scrollWidth > el.clientWidth + 0.5 && px > 10) { px -= 0.5; el.style.fontSize = px + "px"; }
+    }
+    window.addEventListener("resize", () => punchFitStatus());
     function renderPunch() {
       if (!punchEnabled()) return;
       const st = punchNow();
@@ -1257,6 +1268,7 @@
         else text = `退勤済み ${punchHM(inEv.ms)}〜${punchHM(last.ms)}`;
       }
       statusEl.textContent = text;
+      punchFitStatus();
       const pending = punchQueue.length ? `・未送信${punchQueue.length}件` : "";
       document.getElementById("punchMonth").textContent = `今月 ${st.monthDays}日${pending}`;
       document.querySelectorAll("#punchBar .punch-btn").forEach(b => {
@@ -1337,24 +1349,26 @@
       const taken = new Set(shifts.filter(s => s.date === date && s.car).map(s => s.car));
       return shiftCars(cfg).filter(c => shiftCarUsable(c, date) && !taken.has(c.id));
     }
-    // 優先する人の呼び名（「奥山 憲史」→「奥山」）
-    function shiftSurname(name) {
-      const n = String(name || "").trim();
-      return n.split(/[\s　]+/)[0] || n;
-    }
-    // 登録画面の号車の選択肢。優先する人がいる車は、本人には先頭に出して最初から選んだ状態、
-    //   ほかの人には最後に「5号車（奥山さん優先）」と出す（選べば普通に登録できる）。
+    // 登録画面の号車の選択肢：空いている車だけを号車の順に、名前だけ（「5号車」）で出す。
+    //   最初は何も選ばない。ただし、優先する人には自分の車が空いていれば最初から選んだ状態にする（他の人には何も出さない）。
     //   free は自分の今の登録を除いて作った空き号車。keepCar（変更のときの今の車）があればそれを選んだ状態にする。
-    //   戻り値 {options:[{id, text}], selected}。selected が null なら最初は何も選ばない（優先の車しか空いていないとき）
-    function shiftCarOptions(free, me, nameOf, keepCar) {
-      const mine = free.filter(c => c.preferred === me);
-      const plain = free.filter(c => !c.preferred);
-      const others = free.filter(c => c.preferred && c.preferred !== me);
-      const options = mine.concat(plain).map(c => ({ id: c.id, text: c.label }))
-        .concat(others.map(c => ({ id: c.id, text: `${c.label}（${shiftSurname(nameOf(c.preferred))}さん優先）` })));
-      let selected = mine.length ? mine[0].id : (plain.length ? plain[0].id : null);
+    //   戻り値 {options:[{id, text}], selected}。selected が null なら未選択
+    function shiftCarOptions(free, me, keepCar) {
+      const options = free.map(c => ({ id: c.id, text: c.label }));
+      const mine = free.find(c => c.preferred && c.preferred === me);
+      let selected = mine ? mine.id : null;
       if (keepCar && options.some(o => o.id === keepCar)) selected = keepCar;
       return { options, selected };
+    }
+    // シフト画面に出す月：当月・翌月のうち、受付開始（openFrom）の月より前でない月
+    function shiftVisibleMonths(cfg, nowMs) {
+      const open = String((cfg && cfg.openFrom) || "").slice(0, 7);
+      return shiftMonths(nowMs).filter(ym => !open || ym >= open);
+    }
+    // 最初に開く月：本人がまだ登録できる日がある一番早い月（どの月にも無ければ出す月の先頭）
+    function shiftFirstMonth(cfg, nowMs, months) {
+      for (const ym of months) if (shiftMonthDays(ym).some(d => shiftDayState(cfg, d, nowMs).ok)) return ym;
+      return months[0] || null;
     }
     // 時刻の選択肢（15分刻み 6:00〜22:00）
     function shiftTimeOptions() {
@@ -1381,6 +1395,8 @@
     let shiftList = [];        // 当月・翌月の shifts（自店）
     let shiftMonth = null;     // 表示中の月 "YYYY-MM"
     let shiftDate = null;      // 開いている日
+    let shiftPickMonth = false; // 開いた直後（読み込んだら、登録できる一番早い月を選ぶ）
+    let shiftCarPick;          // 登録の枠で選んでいる号車（undefined＝まだ決めていない／null＝未選択）
     let shiftBusy = false;
     let shiftLoadGen = 0;
     function shiftEnabled() { return punchEnabled() && SHIFT_BRANCHES.includes(punchBranch); }
@@ -1392,7 +1408,8 @@
     function shiftSetBody(html) { document.getElementById("shiftBody").innerHTML = html; }
     function shiftShowButton() {
       const b = document.getElementById("shiftBtn");
-      if (b) b.style.display = shiftEnabled() ? "" : "none";
+      if (b) b.style.display = (shiftEnabled() && !punchUndo) ? "" : "none";
+      punchFitStatus();   // ボタンの分だけ状態の文字の幅が変わる
     }
     function shiftReset() {
       shiftCfg = null; shiftList = []; shiftMonth = null; shiftDate = null; shiftBusy = false; shiftLoadGen++;
@@ -1406,8 +1423,7 @@
 
     window.openShift = () => {
       if (!shiftEnabled()) return;
-      const ms = shiftMonths(Date.now());
-      if (!ms.includes(shiftMonth)) shiftMonth = ms[0];
+      shiftPickMonth = true;   // 開くたびに、登録できる一番早い月から見せる
       document.getElementById("shiftModal").style.display = "flex";
       loadShifts();
     };
@@ -1433,6 +1449,9 @@
         if (gen !== shiftLoadGen) return;
         shiftCfg = cs.exists() ? cs.data() : null;
         shiftList = ss.docs.map(d => d.data());
+        const months = shiftVisibleMonths(shiftCfg, Date.now());
+        if (shiftPickMonth || !months.includes(shiftMonth)) shiftMonth = shiftFirstMonth(shiftCfg, Date.now(), months);
+        shiftPickMonth = false;
       } catch (e) {
         if (gen !== shiftLoadGen) return;
         console.error("シフトの読み込み", e);
@@ -1443,16 +1462,19 @@
       if (shiftDate && document.getElementById("shiftDayPanel").style.display !== "none") renderShiftDay();
     }
 
+    // 月の切替（画面上部の中央）。受付開始前の月は出さない。1か月だけのときは「1月」と見出しだけ
     function renderShiftTabs() {
-      const ms = shiftMonths(Date.now());
-      document.getElementById("shiftTabs").innerHTML = ms.map(ym =>
-        `<button class="shift-tab${ym === shiftMonth ? " on" : ""}" onclick="shiftSetMonth('${ym}')">${Number(ym.slice(5, 7))}月</button>`).join("");
+      const ms = (shiftCfg && !shiftPickMonth) ? shiftVisibleMonths(shiftCfg, Date.now()) : [];
+      const label = ym => `${Number(ym.slice(5, 7))}月`;
+      document.getElementById("shiftTabs").innerHTML = ms.length > 1
+        ? ms.map(ym => `<button class="shift-tab${ym === shiftMonth ? " on" : ""}" onclick="shiftSetMonth('${ym}')">${label(ym)}</button>`).join("")
+        : (ms.length === 1 ? `<span class="shift-month-title">${label(ms[0])}</span>` : "");
     }
 
     function renderShift() {
       renderShiftTabs();
       if (!shiftCfg) { shiftSetBody(`<div class="shift-msg">この店のシフトはまだ使えません。</div>`); return; }
-      if (shiftMonth < String(shiftCfg.openFrom || "").slice(0, 7)) {
+      if (!shiftMonth || !shiftVisibleMonths(shiftCfg, Date.now()).includes(shiftMonth)) {   // 当月・翌月とも受付開始前
         shiftSetBody(`<div class="shift-msg">${escHtml(shiftOpenMessage(shiftCfg.openFrom))}</div>`);
         return;
       }
@@ -1490,8 +1512,15 @@
 
     window.openShiftDay = (date) => {
       shiftDate = date;
+      shiftCarPick = undefined;
+      document.getElementById("shiftDayBox").innerHTML = "";   // 前に開いた日の時刻を引き継がない
       document.getElementById("shiftDayPanel").style.display = "flex";
       renderShiftDay();
+    };
+    // 号車のボタン（押すと選んだ状態に。時刻の選択を消さないよう、枠は作り直さない）
+    window.shiftPickCar = (id) => {
+      shiftCarPick = id;
+      document.querySelectorAll("#shiftDayBox .shift-car").forEach(b => b.classList.toggle("on", b.dataset.id === id));
     };
     window.closeShiftDay = () => {
       document.getElementById("shiftDayPanel").style.display = "none";
@@ -1525,40 +1554,44 @@
         far: "登録できるのは翌月分までです。",
         closed: "この日は受付していません。",
       };
+      // ボタンは1行（左に「閉じる」、右ほど主な操作：閉じる｜取り消す｜登録する・変更する）
+      const btns = [`<button class="punch-modal-cancel" onclick="closeShiftDay()"${dis}>閉じる</button>`];
       if (!st.ok) {
         out.push(`<div class="shift-warn">${escHtml(msg[st.why] || "")}</div>`);
         if (mine && shiftCanSelfCancel(date, now)) {
-          out.push(`<div class="punch-modal-actions"><button class="punch-modal-cancel" onclick="shiftCancelMine()"${dis}>自分の登録を取り消す</button></div>`);
+          btns.push(`<button class="punch-modal-cancel" onclick="shiftCancelMine()"${dis}>自分の登録を取り消す</button>`);
         }
       } else {
         // 登録・変更のフォーム
-        const times = mine ? { start: mine.start, end: mine.end } : shiftDefaultTimes(shiftReadLast());
+        // 送信中の描き直しでは、いま選んでいる時刻を残す
+        const cs = document.getElementById("shiftStartSel"), ce = document.getElementById("shiftEndSel");
+        const times = (cs && ce) ? { start: cs.value, end: ce.value }
+          : (mine ? { start: mine.start, end: mine.end } : shiftDefaultTimes(shiftReadLast()));
         let carHtml = `<div class="shift-form-row"><span>号車</span><b>直行（号車なし）</b></div>`;
         let canSave = true;
         if (punchMode === "office") {
           const others = shiftList.filter(s => !(s.email === punchEmail && s.date === date));
           const free = shiftFreeCars(shiftCfg, date, others);
-          const co = shiftCarOptions(free, punchEmail, staffName, mine ? mine.car : null);
+          const co = shiftCarOptions(free, punchEmail, mine ? mine.car : null);
+          if (shiftCarPick === undefined) shiftCarPick = co.selected;
+          if (shiftCarPick && !co.options.some(o => o.id === shiftCarPick)) shiftCarPick = null;   // 読み直したら埋まっていた
           if (!co.options.length) {
             carHtml = `<div class="shift-warn">この日は空いている号車がありません。</div>`;
             canSave = false;
           } else {
-            carHtml = `<div class="shift-form-row"><span>号車</span><select id="shiftCarSel">`
-              + (co.selected == null ? `<option value="" selected>選んでください</option>` : "")
-              + co.options.map(o => `<option value="${escHtml(o.id)}"${o.id === co.selected ? " selected" : ""}>${escHtml(o.text)}</option>`).join("")
-              + `</select></div>`;
+            carHtml = `<div class="shift-form-col"><span class="shift-form-lbl">号車</span><div class="shift-cars">`
+              + co.options.map(o => `<button type="button" class="shift-car${o.id === shiftCarPick ? " on" : ""}" data-id="${escHtml(o.id)}" onclick="shiftPickCar(this.dataset.id)"${dis}>${escHtml(o.text)}</button>`).join("")
+              + `</div></div>`;
           }
         }
         out.push(`<div class="shift-form">${carHtml}`
           + (canSave ? `<div class="shift-form-row"><span>時間</span>${shiftSelectHtml("shiftStartSel", shiftTimeOptions(), times.start)}〜${shiftSelectHtml("shiftEndSel", shiftTimeOptions(), times.end)}</div>` : "")
           + `</div>`);
-        const btns = [];
         if (mine) btns.push(`<button class="punch-modal-cancel" onclick="shiftCancelMine()"${dis}>取り消す</button>`);
         if (canSave) btns.push(`<button class="punch-modal-ok" onclick="shiftSave()"${dis}>${mine ? "変更する" : "登録する"}</button>`);
-        out.push(`<div class="punch-modal-actions">${btns.join("")}</div>`);
       }
+      out.push(`<div class="punch-modal-actions shift-actions">${btns.join("")}</div>`);
       if (shiftBusy) out.push(`<div class="shift-busy">送信中…（確定するまで画面を閉じないでください）</div>`);
-      out.push(`<div class="punch-modal-actions"><button class="punch-modal-cancel" onclick="closeShiftDay()"${dis}>閉じる</button></div>`);
       box.innerHTML = out.join("");
     }
 
@@ -1573,7 +1606,7 @@
       const end = (document.getElementById("shiftEndSel") || {}).value;
       let car = null;
       if (punchMode === "office") {
-        car = (document.getElementById("shiftCarSel") || {}).value || "";
+        car = shiftCarPick || "";
         if (!car) { showToast("号車を選んでください", "warn"); return; }
       }
       if (!start || !end || start >= end) { showToast("終わりの時刻は始まりより後にしてください", "warn"); return; }
@@ -4225,7 +4258,10 @@
       padding: 6px 12px; border-radius: 6px; background: transparent;
       border: 1px solid #374151; color: #9ca3af; font-size: 12px; cursor: pointer;
     }
-    #map { flex: 1; width: 100%; }
+    /* ZENRIN 地図のコントロール（方位・＋－・©ZENRIN）はライブラリが非常に大きい z-index を付ける。
+       祖先に重なりの箱が無いとページ全体で比べられ、シフト画面・打刻のダイアログ（z-index 1000〜）の上に出て押せてしまう。
+       地図を独立した重なりの箱にして閉じ込める（地図の中の順序は変えない。admin.html の .right-panel と同じ） */
+    #map { flex: 1; width: 100%; position: relative; isolation: isolate; }
     /* 起動時ローディング：初期測位が確定するまで画面を覆う。
        これが無いと拠点駅中心のフレームが測位完了まで見えてしまう（＝改修前の挙動）。 */
     #mapLoading {
@@ -4443,23 +4479,24 @@
     .toast {
       position: fixed; bottom: 80px; left: 50%; transform: translateX(-50%);
       padding: 10px 20px; border-radius: 20px; font-size: 13px; font-weight: 500;
-      z-index: 999; opacity: 0; transition: opacity 0.3s; pointer-events: none; white-space: nowrap;
+      z-index: 1100; opacity: 0; transition: opacity 0.3s; pointer-events: none; white-space: nowrap;
     }
     .toast.ok    { background: #065f46; color: #6ee7b7; }
     .toast.error { background: #7f1d1d; color: #fca5a5; }
     .toast.warn  { background: #78350f; color: #fcd34d; }
 
     /* ===== タイムカード（T-1） ===== */
+    /* 1段に収める（360px 幅でも）：状態の文字は残りの幅に入れ、入らなければ punchFitStatus が小さくする */
     .punch-bar {
       flex-shrink: 0; z-index: 9; background: #0f172a; border-bottom: 1px solid #1f2937;
-      padding: 6px 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px;
+      padding: 6px 6px; display: flex; flex-wrap: wrap; align-items: center; gap: 5px;
     }
-    .punch-info { display: flex; flex-direction: column; min-width: 0; flex: 1 1 120px; }
-    .punch-status { font-size: 13px; font-weight: 700; color: #f9fafb; white-space: nowrap; }
-    .punch-month { font-size: 11px; color: #9ca3af; }
-    .punch-btns { display: flex; gap: 6px; }
+    .punch-info { display: flex; flex-direction: column; min-width: 0; flex: 1 1 0; }
+    .punch-status { font-size: 13px; font-weight: 700; color: #f9fafb; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .punch-month { font-size: 11px; color: #9ca3af; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .punch-btns { display: flex; gap: 4px; flex: 0 0 auto; }
     .punch-btn {
-      padding: 8px 10px; min-width: 52px; border-radius: 8px; border: none;
+      padding: 8px 0; min-width: 42px; border-radius: 8px; border: none;
       font-size: 14px; font-weight: 700; font-family: inherit; cursor: pointer;
       background: #2563eb; color: #fff;
     }
@@ -4468,7 +4505,7 @@
     .punch-btn:disabled { background: #1f2937; color: #4b5563; cursor: default; }
     .punch-warn { flex-basis: 100%; font-size: 12px; font-weight: 700; color: #fcd34d; }
     .punch-undo-mini {
-      padding: 4px 8px; border-radius: 12px; border: 1px solid #6ee7b7; background: transparent;
+      flex: 0 0 auto; padding: 4px 6px; border-radius: 12px; border: 1px solid #6ee7b7; background: transparent;
       color: #6ee7b7; font-size: 11px; font-weight: 700; font-family: inherit; cursor: pointer; white-space: nowrap;
     }
     .punch-undo {
@@ -4512,26 +4549,29 @@
 
     /* ===== シフト（S-1） ===== */
     .shift-open-btn {
-      padding: 8px 10px; border-radius: 8px; border: 1px solid #60a5fa; background: transparent;
-      color: #bfdbfe; font-size: 13px; font-weight: 700; font-family: inherit; cursor: pointer; white-space: nowrap;
+      flex: 0 0 auto; padding: 8px 5px; border-radius: 8px; border: 1px solid #60a5fa; background: transparent;
+      color: #bfdbfe; font-size: 12px; font-weight: 700; font-family: inherit; cursor: pointer; white-space: nowrap;
     }
     .shift-modal {
       position: fixed; inset: 0; z-index: 1000; background: #0b1220; display: flex; flex-direction: column;
     }
     .emu-on .shift-modal { top: 26px; }
     .shift-box { display: flex; flex-direction: column; height: 100%; color: #e5e7eb; }
+    /* 見出し：左「シフト」・中央に月の切替・右「閉じる」 */
     .shift-head {
-      display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid #1f2937; background: #0f172a;
+      display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 8px; padding: 10px 12px;
+      border-bottom: 1px solid #1f2937; background: #0f172a;
     }
-    .shift-title { font-size: 16px; font-weight: 700; color: #f9fafb; }
-    .shift-tabs { display: flex; gap: 6px; flex: 1; }
+    .shift-title { font-size: 16px; font-weight: 700; color: #f9fafb; white-space: nowrap; }
+    .shift-tabs { display: flex; gap: 6px; justify-content: center; }
+    .shift-month-title { font-size: 18px; font-weight: 700; color: #f9fafb; }
     .shift-tab {
       padding: 6px 12px; border-radius: 16px; border: 1px solid #374151; background: #111827; color: #d1d5db;
       font-size: 14px; font-weight: 700; font-family: inherit; cursor: pointer;
     }
     .shift-tab.on { background: #2563eb; border-color: #2563eb; color: #fff; }
     .shift-close {
-      padding: 6px 12px; border-radius: 8px; border: none; background: #374151; color: #e5e7eb;
+      justify-self: end; padding: 6px 12px; border-radius: 8px; border: none; background: #374151; color: #e5e7eb;
       font-size: 14px; font-weight: 700; font-family: inherit; cursor: pointer;
     }
     .shift-body { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding-bottom: 24px; }
@@ -4560,9 +4600,20 @@
     .shift-form { margin: 12px 0 4px; display: flex; flex-direction: column; gap: 10px; }
     .shift-form-row { display: flex; align-items: center; gap: 8px; font-size: 14px; }
     .shift-form-row > span { flex: 0 0 40px; color: #9ca3af; }
+    .shift-form-col { display: flex; flex-direction: column; gap: 6px; font-size: 14px; }
+    .shift-form-lbl { color: #9ca3af; }
+    .shift-cars { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 8px; }
+    .shift-car {
+      padding: 14px 6px; border-radius: 10px; border: 2px solid #374151; background: #1f2937; color: #f9fafb;
+      font-size: 17px; font-weight: 700; font-family: inherit; cursor: pointer;
+    }
+    .shift-car.on { background: #2563eb; border-color: #93c5fd; }
+    .shift-car:disabled { opacity: 0.6; }
     .shift-form-row select {
       font-size: 16px; padding: 6px 8px; border-radius: 8px; border: 1px solid #374151; background: #1f2937; color: #f9fafb;
     }
+    .shift-actions { flex-wrap: nowrap; }
+    .shift-actions button { white-space: nowrap; }
     .shift-busy { margin-top: 8px; font-size: 12px; color: #93c5fd; }
 
     /* エミュレータ接続中（localhost かつ ?emu=1 のときだけ。付与は先頭の module） */
