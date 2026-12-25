@@ -17,7 +17,7 @@
     import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
     import { getAuth, connectAuthEmulator, signInWithEmailAndPassword, signOut, onAuthStateChanged }
       from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
-    import { getFirestore, connectFirestoreEmulator, collection, addDoc, query, where, getDocs, getDoc, getDocFromServer, onSnapshot, updateDoc, deleteDoc, doc, setDoc, deleteField, serverTimestamp, runTransaction, Timestamp }
+    import { getFirestore, connectFirestoreEmulator, collection, addDoc, query, where, getDocs, getDoc, getDocFromServer, onSnapshot, updateDoc, deleteDoc, doc, setDoc, deleteField, serverTimestamp, runTransaction, Timestamp, writeBatch }
       from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
 
     const firebaseConfig = {
@@ -563,6 +563,32 @@
     }
     renderStatusOptions();
 
+    // ===== ピンの書き込み（追加・更新・削除は必ずここを通す）=====
+    // updatedAt（サーバー時刻）を必ず付ける。今後「前回から変わったピンだけ」を読むための目印で、
+    //   付け忘れるとその変更がほかの端末に届かなくなる。pins へ addDoc / updateDoc / deleteDoc を直接呼ばないこと。
+    // 削除は今までどおりピンを実際に消し、同じ書き込みで pin_deletes に「消した記録」を残す（片方だけにはならない）。
+    // ※ index.html と admin.html で同じ内容にしておくこと。
+    function pinAdd(data) { return addDoc(collection(db, "pins"), { ...data, updatedAt: serverTimestamp() }); }
+    function pinUpdate(id, data) { return updateDoc(doc(db, "pins", id), { ...data, updatedAt: serverTimestamp() }); }
+    function pinDelete(id) {
+      const batch = writeBatch(db);
+      batch.delete(doc(db, "pins", id));
+      batch.set(doc(db, "pin_deletes", id), { branch: myBranch, deletedAt: serverTimestamp(), by: auth.currentUser?.email || "" });
+      return batch.commit();
+    }
+    // updatedAt だけの違いか。自分の書き込みは「仮の表示→サーバーの時刻が確定」で2回届くので、2回目の描き直しを省くのに使う。
+    function pinSame(a, b) {
+      if (a === b) return true;
+      if (!a || !b || typeof a !== "object" || typeof b !== "object" || Array.isArray(a) !== Array.isArray(b)) return false;
+      const ka = Object.keys(a), kb = Object.keys(b);
+      return ka.length === kb.length && ka.every(k => k in b && pinSame(a[k], b[k]));
+    }
+    function pinOnlyStamped(before, after) {
+      if (!before || !after) return false;
+      const { updatedAt: _a, ...x } = before, { updatedAt: _b, ...y } = after;
+      return pinSame(x, y);
+    }
+
     // ===== OFFLINE SYNC =====
     // 送信の最中か。更新通知の再読み込みを止めるのに使う：送信済みでも localStorage のキューは
     // ループが終わるまで書き戻されないため、途中で再読み込みすると同じピンがもう一度送られて二重になる。
@@ -581,7 +607,7 @@
           try {
             // オフライン中に採番できなかったピンは同期時に採番（既に番号があれば維持）。
             if (item.seqNo == null) item.seqNo = await nextSeqNo();
-            const ref = await addDoc(collection(db, "pins"), item);
+            const ref = await pinAdd(item);
             undoUpgradeQueued(item, ref.id);   // 同期でIDが確定＝Undo対象を doc に昇格（同期後もUndoできる）
             justSavedIds.add(ref.id);   // 電波の悪い所で打ったピンも、描画上限を超えたエリアで見えなくならないように
             const i = offlineQueue.indexOf(item);
@@ -2790,6 +2816,10 @@
           else if (!navigator.onLine && pinLoading) { clearedNow = true; setPinLoading(null); }   // オフラインでキャッシュから返った＝待たせない
         }
         if (gotFirst && !clearedNow && snap.docChanges().length === 0) return;
+        // 自分が保存したピンの「サーバー時刻の確定」だけの通知は描き直さない（見た目は変わらない）。
+        const chg = snap.docChanges();
+        if (gotFirst && !clearedNow && chg.length <= 20 && chg.every(c => c.type === "modified"
+            && pinOnlyStamped(lastPinDocs.find(p => p.id === c.doc.id)?.data, c.doc.data()))) return;
         gotFirst = true;
         // 担当者カラー・表示名はログイン時に1回読み済み（ここでは読まない）。
         lastPinDocs = snap.docs.map(d => ({ id:d.id, data:d.data() }));
@@ -3296,7 +3326,7 @@
             update.needsReview = false;
             update.reviewReason = deleteField();
           }
-          await updateDoc(doc(db, "pins", editingPinId), update);
+          await pinUpdate(editingPinId, update);
           showToast("更新しました");
           closeModal();
         } catch(e) {
@@ -3369,7 +3399,7 @@
           try {
             // 固定連番を採番してから保存（オンライン時のみ。オフラインは同期時に採番）。
             pinData.seqNo = await nextSeqNo();
-            const ref = await addDoc(collection(db, "pins"), pinData);
+            const ref = await pinAdd(pinData);
             undoPush({ kind: "doc", id: ref.id });   // 直近作成としてUndo対象に積む
             justSavedIds.add(ref.id);   // 描画上限を超えていても自分が打ったピンは表示する
             // 保存直後の即時描画も表示対象判定を通す（保存中に画面外へパンした場合は描かない。onSnapshot/idleが拾う）
@@ -3401,7 +3431,7 @@
     async function removePinDoc(id) {
       removePinMarker(id);
       try {
-        await deleteDoc(doc(db, "pins", id));
+        await pinDelete(id);
       } catch (e) {
         // 本当の失敗（権限）だけ通知。ネットワーク一時失敗は黙認（Firestore再送＋onSnapshotで確定）。
         // 権限で消せていない場合、lastPinDocsに残り次のidleのrelayoutVisiblePinsでピンが戻る＝実態を反映。

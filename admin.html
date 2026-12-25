@@ -1932,7 +1932,16 @@
         // stats/ドロップダウン/地図/Excel はすべてこの allPins（自店）から作る。並びは従来の orderBy("createdAt","desc") と同じ。
         // 届いた変更（docChanges）の分だけ d.data() を取り出して反映する（以前は受信のたびに全件を取り出し直して並べ替えていた）。
         const first = !pinsRendered;
-        const changes = snap.docChanges().map(c => ({ type: c.type, id: c.doc.id, data: c.type === "removed" ? null : c.doc.data() }));
+        let changes = snap.docChanges().map(c => ({ type: c.type, id: c.doc.id, data: c.type === "removed" ? null : c.doc.data() }));
+        // 自分の保存の「サーバー時刻の確定」だけの通知は反映も描き直しも要らない（見た目は変わらない）。
+        if (!first) {
+          changes = changes.filter(c => {
+            if (c.type !== "modified" || !pinById.has(c.id)) return true;
+            const { id: _id, ...old } = pinById.get(c.id);
+            return !pinOnlyStamped(old, c.data);
+          });
+          if (!changes.length) return;
+        }
         const r = pinApplyChanges(allPins, pinById, pinDupGrid, changes, first ? -1 : PIN_BULK_AT);
         allPins = r.arr;
         for (const id of r.changedIds) pinZoneCache.delete(id);   // 除外エリアの判定は、変わったピンだけ次に使う時に判定し直す
@@ -2900,7 +2909,7 @@
         // ① otherCompany 一括解除。batch上限500に対し400刻みで分割。
         for (let i = 0; i < plan.ocIds.length; i += 400) {
           const batch = writeBatch(db);
-          plan.ocIds.slice(i, i + 400).forEach(id => batch.update(doc(db, "pins", id), { otherCompany: false }));
+          plan.ocIds.slice(i, i + 400).forEach(id => batch.update(doc(db, "pins", id), { otherCompany: false, updatedAt: serverTimestamp() }));
           await batch.commit();
         }
         // ② 周回を進める。merge で既存 rounds を保ちつつ arrayUnion で履歴を追記。
@@ -3814,12 +3823,38 @@
       renderList();
     };
 
+    // ===== ピンの書き込み（追加・更新・削除は必ずここを通す）=====
+    // updatedAt（サーバー時刻）を必ず付ける。今後「前回から変わったピンだけ」を読むための目印で、
+    //   付け忘れるとその変更がほかの端末に届かなくなる。pins へ addDoc / updateDoc / deleteDoc を直接呼ばないこと。
+    // 削除は今までどおりピンを実際に消し、同じ書き込みで pin_deletes に「消した記録」を残す（片方だけにはならない）。
+    // ※ index.html と admin.html で同じ内容にしておくこと。
+    function pinAdd(data) { return addDoc(collection(db, "pins"), { ...data, updatedAt: serverTimestamp() }); }
+    function pinUpdate(id, data) { return updateDoc(doc(db, "pins", id), { ...data, updatedAt: serverTimestamp() }); }
+    function pinDelete(id) {
+      const batch = writeBatch(db);
+      batch.delete(doc(db, "pins", id));
+      batch.set(doc(db, "pin_deletes", id), { branch: myBranch, deletedAt: serverTimestamp(), by: auth.currentUser?.email || "" });
+      return batch.commit();
+    }
+    // updatedAt だけの違いか。自分の書き込みは「仮の表示→サーバーの時刻が確定」で2回届くので、2回目の描き直しを省くのに使う。
+    function pinSame(a, b) {
+      if (a === b) return true;
+      if (!a || !b || typeof a !== "object" || typeof b !== "object" || Array.isArray(a) !== Array.isArray(b)) return false;
+      const ka = Object.keys(a), kb = Object.keys(b);
+      return ka.length === kb.length && ka.every(k => k in b && pinSame(a[k], b[k]));
+    }
+    function pinOnlyStamped(before, after) {
+      if (!before || !after) return false;
+      const { updatedAt: _a, ...x } = before, { updatedAt: _b, ...y } = after;
+      return pinSame(x, y);
+    }
+
     // ===== DELETE 1件 =====
     window.deletePin = async (id, e) => {
       e.stopPropagation();
       if (!confirm("このピンを削除しますか？")) return;
       try {
-        await deleteDoc(doc(db, "pins", id));
+        await pinDelete(id);
         checkedIds.delete(id);
         showToast("削除しました");
       } catch(e) { showToast("削除に失敗しました", "error"); }
@@ -3834,7 +3869,7 @@
       if (ids.length === 0) { showToast("反社/NGは一括削除の対象外です（個別に🗑で削除してください）", "warn"); return; }
       if (!confirm(`${ids.length}件を削除しますか？${skipped ? `（反社/NG ${skipped}件は一括対象外・個別削除は可）` : ""}`)) return;
       try {
-        await Promise.all(ids.map(id => deleteDoc(doc(db, "pins", id))));
+        await Promise.all(ids.map(id => pinDelete(id)));
         ids.forEach(id => checkedIds.delete(id));
         showToast("削除しました");
       } catch(e) { showToast("削除に失敗しました", "error"); }
@@ -4059,7 +4094,7 @@
           needsReview: review,
         };
         if (!review) update.reviewReason = deleteField();
-        await updateDoc(doc(db, "pins", id), update);
+        await pinUpdate(id, update);
         showToast("地番を保存しました");
       } catch(e) { showToast("保存に失敗しました", "error"); }
     };
@@ -4072,7 +4107,7 @@
       const p = allPins.find(x => x.id === id) || {};
       if (p.reviewReason !== "参考地番・要確認" || p.chibanManual === true) return;   // 二重ガード
       try {
-        await updateDoc(doc(db, "pins", id), {
+        await pinUpdate(id, {
           chibanManual: true,
           needsReview: false,
           reviewReason: deleteField(),
@@ -4120,7 +4155,7 @@
           update.areaCode = area.areaCode;
           update.areaName = area.areaName;
         }
-        await updateDoc(doc(db, "pins", id), update);
+        await pinUpdate(id, update);
         if (!address)                   showToast("住所を保存しました");
         else if (area && area.areaCode) showToast(`住所を保存しました（${area.areaName}）`);
         else                            showToast("住所を保存しました（エリア未判定）", "warn");
@@ -4337,7 +4372,7 @@
           createdAt: new Date().toISOString(),
           seqNo: await nextSeqNo(),
         };
-        await addDoc(collection(db, "pins"), pinData);   // onSnapshot が拾って自動再描画
+        await pinAdd(pinData);   // onSnapshot が拾って自動再描画
         clearRegTempMarker();
         // エリア未判定は事務員がその場で気づけるよう警告色で明示する（D-1b のバックフィル対象になる）。
         showToast(`「${label}」ピンを登録しました${areaCode ? "" : "（エリア未判定）"}`,
@@ -4452,7 +4487,7 @@
     window.saveAdminMemo = async (id, value) => {
       const adminMemo = value.trim();
       try {
-        await updateDoc(doc(db, "pins", id), { adminMemo });
+        await pinUpdate(id, { adminMemo });
         showToast("事務員メモを保存しました");
       } catch(e) { showToast("保存に失敗しました", "error"); }
     };
@@ -4461,7 +4496,7 @@
     // status とは独立の属性。gyoubutsu撤去で灰色化した旧ピンの付替や、通常の設定/解除に使う。
     window.toggleOtherCompany = async (id, checked) => {
       try {
-        await updateDoc(doc(db, "pins", id), { otherCompany: checked });
+        await pinUpdate(id, { otherCompany: checked });
         showToast(checked ? "他社物件に設定しました" : "他社物件を解除しました");
       } catch(e) { showToast("更新に失敗しました", "error"); }
     };
@@ -4489,7 +4524,7 @@
     }
     window.saveReward = async (id, reason) => {
       try {
-        await updateDoc(doc(db, "pins", id), reason
+        await pinUpdate(id, reason
           ? { rewardExcluded: true, rewardExcludedReason: reason, rewardExcludedBy: auth.currentUser?.email || "", rewardExcludedAt: new Date().toISOString() }
           : { rewardExcluded: deleteField(), rewardExcludedReason: deleteField(), rewardExcludedBy: deleteField(), rewardExcludedAt: deleteField() });
         showToast(reason ? `報酬対象外（${reason}）にしました` : "報酬の対象に戻しました");
@@ -4501,7 +4536,7 @@
     // 地図上の「公図取得済みマーク（kouzu_marks）」とは別物。地番・needsReview には影響させない。
     window.saveKozuNeeded = async (id, on) => {
       try {
-        await updateDoc(doc(db, "pins", id), on
+        await pinUpdate(id, on
           ? { kozuNeeded: true, kozuNeededBy: auth.currentUser?.email || "", kozuNeededAt: new Date().toISOString() }
           : { kozuNeeded: deleteField(), kozuNeededBy: deleteField(), kozuNeededAt: deleteField() });
         showToast(on ? "公図が必要の印を付けました" : "公図が必要の印を外しました");
@@ -4511,7 +4546,7 @@
     // ===== UPDATE STATUS =====
     window.updateStatus = async (id, status) => {
       try {
-        await updateDoc(doc(db, "pins", id), { status });
+        await pinUpdate(id, { status });
         showToast("ステータスを更新しました");
       } catch(e) { showToast("更新に失敗しました", "error"); }
     };
@@ -4774,7 +4809,7 @@
       const exportedAt = new Date().toISOString();
       const exportedBy = auth.currentUser?.email || "";
       await Promise.all(
-        pins.map(p => updateDoc(doc(db, "pins", p.id), { exportedAt, exportedBy }).catch(()=>{}))
+        pins.map(p => pinUpdate(p.id, { exportedAt, exportedBy }).catch(()=>{}))
       );
       const lc = legacyCnt;
       const legacyLine = `冊子照合：取得済み ${lc.取得済み}／再取得目安 ${lc.再取得目安}／要確認 ${lc.要確認}／照合不可 ${lc.照合不可}／照合できず ${lc.照合できず}／空欄 ${lc.空欄}`;
@@ -4801,7 +4836,7 @@
       if (!confirm(msg)) return;
       try {
         await Promise.all(
-          targets.map(p => updateDoc(doc(db, "pins", p.id), { exportedAt: deleteField(), exportedBy: deleteField() }))
+          targets.map(p => pinUpdate(p.id, { exportedAt: deleteField(), exportedBy: deleteField() }))
         );
         showToast(`${targets.length}件を未出力に戻しました`);
       } catch(e) { showToast("取消に失敗しました", "error"); }

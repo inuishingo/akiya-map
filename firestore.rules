@@ -31,6 +31,28 @@ service cloud.firestore {
                     && (resource.data.uid == request.auth.uid || isAdmin());
     }
 
+    // ピンの「消した記録」（pin_deletes）。doc ID = 消したピンの ID。{branch, deletedAt, by}。
+    //   端末に保存したピンから、ほかの人が消したものを外すために使う（消えたピンは「変わったピン」としては届かないため）。
+    //   書けるのは、そのピンを消せる人が、ピンを消すのと同じ書き込みの中でだけ（記録だけ作る・ピンを残したまま作るは拒否）。
+    //   update は、同じ ID でピンを復元したあとにもう一度消したとき用。記録を消すことは誰もできない。
+    function pinDeleteOk(pinId) {
+      let path = /databases/$(database)/documents/pins/$(pinId);
+      let pin = get(path).data;
+      let d = request.resource.data;
+      return d.keys().hasOnly(['branch', 'deletedAt', 'by'])
+        && d.keys().hasAll(['branch', 'deletedAt', 'by'])
+        && d.branch == pin.branch
+        && d.deletedAt == request.time
+        && d.by == request.auth.token.email
+        && !existsAfter(path)
+        && (pin.uid == request.auth.uid || isAdmin());
+    }
+    match /pin_deletes/{pinId} {
+      allow read: if isSignedIn();
+      allow create, update: if isSignedIn() && pinDeleteOk(pinId);
+      allow delete: if false;
+    }
+
     match /meta/{docId} {
       allow read, write: if isSignedIn();
     }
