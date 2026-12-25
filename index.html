@@ -17,7 +17,7 @@
     import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
     import { getAuth, connectAuthEmulator, signInWithEmailAndPassword, signOut, onAuthStateChanged }
       from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
-    import { getFirestore, connectFirestoreEmulator, collection, addDoc, query, where, getDocs, getDoc, getDocFromServer, onSnapshot, updateDoc, deleteDoc, doc, setDoc, deleteField, serverTimestamp, runTransaction, Timestamp, writeBatch }
+    import { getFirestore, connectFirestoreEmulator, collection, addDoc, query, where, getDocs, getDoc, getDocFromServer, onSnapshot, updateDoc, deleteDoc, doc, setDoc, deleteField, serverTimestamp, runTransaction, Timestamp, writeBatch, getCountFromServer }
       from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
 
     const firebaseConfig = {
@@ -574,7 +574,10 @@
       const batch = writeBatch(db);
       batch.delete(doc(db, "pins", id));
       batch.set(doc(db, "pin_deletes", id), { branch: myBranch, deletedAt: serverTimestamp(), by: auth.currentUser?.email || "" });
-      return batch.commit();
+      const unhide = pinHide ? pinHide(id) : null;   // 画面からは先に消す。拒否されたら戻す
+      const done = batch.commit();
+      if (unhide) done.catch(unhide);
+      return done;
     }
     // updatedAt だけの違いか。自分の書き込みは「仮の表示→サーバーの時刻が確定」で2回届くので、2回目の描き直しを省くのに使う。
     function pinSame(a, b) {
@@ -588,6 +591,268 @@
       const { updatedAt: _a, ...x } = before, { updatedAt: _b, ...y } = after;
       return pinSame(x, y);
     }
+
+    // ── ここから ピン同期（index.html と admin.html で同じ内容にしておくこと。scripts/verify-p3-pinsync.mjs が抜き出して確かめる）
+    // 自店のピンを端末（IndexedDB）に保存し、2回目からは「前回から変わったピン」と「消した記録」だけを読む。
+    //   以前は開くたび・つながり直すたびに自店の全ピン（3万件超）を読み直していた（2026-12-25 の計測）。
+    // 前提：pins の書き込みは必ず updatedAt（サーバー時刻）つき、削除は pin_deletes の記録つき（firestore.rules で強制）。
+    //   管理者権限のスクリプトで pins を直すときも同じようにすること。守らないとその変更はほかの端末に届かない。
+    // 保険：起動時に件数をサーバーと比べ、合わなければ全件を取り直す。最後の全件取得から30日たっても取り直す。
+    // 端末に保存できない環境（シークレット等）やインデックスが無いときは、以前と同じ「全件の購読」で動く。
+    const PSYNC_FLOOR_MS = Date.UTC(2026, 11, 25);          // updatedAt を付け始めた日。これより前には差分が無い
+    const PSYNC_OVERLAP_MS = 10 * 60 * 1000;               // 前回の続きより少し手前から読む（同時の書き込みの取りこぼし防止）
+    const PSYNC_FULL_EVERY_MS = 30 * 24 * 3600 * 1000;
+    const PSYNC_ROTATE_AT = 200;                           // 差分がこの件数たまったら読み始めの位置を進める（再接続時の読み直しを小さく保つ）
+    const PSYNC_BRANCHES = ["名古屋", "京都", "大阪", "神戸"];
+    const psyncDbName = b => "akiya-pins-" + b;
+    const psyncReq = r => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+    async function psyncOpen(branch) {
+      const r = indexedDB.open(psyncDbName(branch), 1);
+      r.onupgradeneeded = () => { r.result.createObjectStore("pins", { keyPath: "id" }); r.result.createObjectStore("meta"); };
+      // iPhone で開くのが終わらないことがあるので、5秒で見切りをつける（全件の購読に切り替わる）
+      const idb = await Promise.race([psyncReq(r), new Promise((_, rej) => setTimeout(() => rej(new Error("indexedDB timeout")), 5000))]);
+      idb.onversionchange = () => idb.close();             // ログアウトで消すときに、ほかのタブが邪魔をしない
+      return idb;
+    }
+    async function psyncRead(idb) {
+      const tx = idb.transaction(["pins", "meta"], "readonly");
+      const [rows, state] = await Promise.all([psyncReq(tx.objectStore("pins").getAll()), psyncReq(tx.objectStore("meta").get("state"))]);
+      return { rows, state };
+    }
+    // ピンと「どこまで読んだか」は必ず同じ書き込みで残す（片方だけ進むと取りこぼす）
+    function psyncWrite(idb, { clear, puts = [], dels = [], state }) {
+      return new Promise((res, rej) => {
+        const tx = idb.transaction(["pins", "meta"], "readwrite");
+        const s = tx.objectStore("pins");
+        if (clear) s.clear();
+        puts.forEach(p => s.put(p));
+        dels.forEach(id => s.delete(id));
+        tx.objectStore("meta").put({ ...state }, "state");
+        tx.oncomplete = () => res(); tx.onerror = tx.onabort = () => rej(tx.error);
+      });
+    }
+    // ログアウトしたら端末のピンを消す（共有端末に残さない）
+    function psyncClear() {
+      try { PSYNC_BRANCHES.forEach(b => indexedDB.deleteDatabase(psyncDbName(b))); } catch (e) {}
+    }
+
+    // onChange(changes, view)：changes=[{type:"added"|"modified"|"removed", id, data, pending}]、view=Map(id→data)。初回は全件が added で届く。
+    // onSynced(view)：サーバーの最新まで追いついた時（1回）。戻り値：止める関数。
+    let pinHide = null;   // startPinSync が動いている間だけ入る（pinDelete が使う）
+    function startPinSync({ branch, onChange, onSynced, onError }) {
+      const pinsCol = collection(db, "pins"), delsCol = collection(db, "pin_deletes");
+      const allQ = query(pinsCol, where("branch", "==", branch));
+      const view = new Map();       // 画面に出すピン（送信中の自分の変更も入る）
+      const known = new Map();      // サーバーで確かめたピン id → updatedAt（ミリ秒・無ければ0）
+      const hidden = new Map();     // 送信中の削除で隠しているピン（拒否されたら戻す）
+      const dead = new Map();       // 消えたピン id → 消えた時刻
+      let idb = null, state = null, stopped = false, emitted = false, syncedSent = false;
+      let unsubP = null, unsubD = null, okP = false, okD = false;
+
+      const emit = ch => { if (stopped || (emitted && !ch.length)) return; emitted = true; onChange(ch, view); };
+      const synced = () => { if (stopped || syncedSent) return; syncedSent = true; onSynced(view); };
+      const split = d => { const { updatedAt, ...data } = d.data(); return { data, u: updatedAt && updatedAt.toMillis ? updatedAt.toMillis() : 0 }; };
+      const save = w => {
+        if (!idb || stopped) return;
+        psyncWrite(idb, { ...w, state }).catch(e => { console.warn("[ピン同期] 端末への保存をやめます", e); idb = null; });
+      };
+      // この端末で消したピンは、サーバーの返事を待たずに隠す（電波が弱い時に、消したピンが地図に戻って見えないように）。
+      // 戻り値：拒否された時に元へ戻す関数。まとめ削除で描き直しが続かないよう、同時に消した分は1回で知らせる。
+      let hideOut = [];
+      const hide = id => {
+        if (stopped || !view.has(id)) return () => {};
+        hidden.set(id, view.get(id)); view.delete(id);
+        if (!hideOut.length) setTimeout(() => { const o = hideOut; hideOut = []; emit(o); }, 0);
+        hideOut.push({ type: "removed", id });
+        return () => {
+          if (stopped || !hidden.has(id)) return;
+          const data = hidden.get(id); hidden.delete(id); view.set(id, data);
+          emit([{ type: "added", id, data }]);
+        };
+      };
+      pinHide = hide;
+      const detach = () => { if (unsubP) unsubP(); if (unsubD) unsubD(); unsubP = unsubD = null; };
+
+      // 以前と同じ「全件の購読」。端末に保存できない・差分が読めないときの逃げ道
+      function plain() {
+        detach(); idb = null;
+        let first = true;
+        unsubP = onSnapshot(allQ, { includeMetadataChanges: true }, snap => {
+          const out = [];
+          if (first && !snap.metadata.fromCache) {         // 端末の古い内容が残っていれば、サーバーに無いものを外す
+            const ids = new Set(snap.docs.map(d => d.id));
+            for (const id of [...view.keys()]) if (!ids.has(id)) { view.delete(id); out.push({ type: "removed", id }); }
+            first = false;
+          }
+          snap.docChanges().forEach(c => {
+            const id = c.doc.id;
+            if (c.type === "removed") { if (!c.doc.metadata.hasPendingWrites) hidden.delete(id); if (view.delete(id)) out.push({ type: "removed", id }); return; }
+            const { data } = split(c.doc);
+            if (hidden.has(id)) { hidden.set(id, data); return; }
+            if (view.has(id) && pinSame(view.get(id), data)) return;
+            const type = view.has(id) ? "modified" : "added";
+            view.set(id, data); out.push({ type, id, data, pending: c.doc.metadata.hasPendingWrites });
+          });
+          if (out.length || !snap.metadata.fromCache) emit(out);
+          if (!snap.metadata.fromCache) synced();
+        }, onError);
+      }
+
+      // 全件を1回だけ取り、端末の中身を入れ替える
+      function full() {
+        return new Promise((res, rej) => {
+          detach();
+          unsubP = onSnapshot(allQ, { includeMetadataChanges: true }, snap => {
+            if (snap.metadata.fromCache || snap.metadata.hasPendingWrites || stopped) return;   // サーバーから届き、自分の送信も終わるまで待つ（圏外なら戻るまで）
+            detach();
+            const out = [], puts = [], ids = new Set();
+            let max = PSYNC_FLOOR_MS;
+            known.clear(); dead.clear();
+            snap.docs.forEach(d => {
+              const id = d.id, { data, u } = split(d), pending = d.metadata.hasPendingWrites;
+              ids.add(id);
+              if (!pending) { known.set(id, u); puts.push({ id, u, d: data }); if (u > max) max = u; }
+              if (hidden.has(id)) { hidden.set(id, data); return; }
+              if (view.has(id) && pinSame(view.get(id), data)) return;
+              const type = view.has(id) ? "modified" : "added";
+              view.set(id, data); out.push({ type, id, data, pending });
+            });
+            for (const id of [...view.keys()]) if (!ids.has(id)) { view.delete(id); out.push({ type: "removed", id }); }
+            state = { p: max, d: max, fullAt: Date.now() };
+            save({ clear: true, puts });
+            emit(out);
+            res();
+          }, rej);
+        });
+      }
+
+      const failed = e => {
+        if (stopped) return;
+        if (e && e.code === "failed-precondition") { console.warn("[ピン同期] 差分が読めないため全件の購読に切り替えます", e); plain(); }
+        else onError(e);
+      };
+      // 差分の購読を1本はる。圏外のあとは、確定した通知で全部を見直してから保存する（保存漏れ防止）
+      function follow(q, handle, again) {
+        let sawCache = false;
+        return onSnapshot(q, { includeMetadataChanges: true }, snap => {
+          if (stopped) return;
+          const cached = snap.metadata.fromCache;
+          let ch = snap.docChanges({ includeMetadataChanges: true }).map(c => ({ type: c.type, doc: c.doc }));
+          if (cached) sawCache = true;
+          else if (sawCache) { sawCache = false; ch = ch.filter(c => c.type === "removed").concat(snap.docs.map(doc => ({ type: "added", doc }))); }
+          handle(ch, cached);
+          if (!cached && !snap.metadata.hasPendingWrites && snap.size >= PSYNC_ROTATE_AT) again();
+        }, failed);
+      }
+      const startedAt = {};
+      const from = ms => Timestamp.fromMillis(ms - PSYNC_OVERLAP_MS);
+      function followPins() {
+        if (unsubP) unsubP();
+        startedAt.p = state.p;
+        unsubP = follow(query(pinsCol, where("branch", "==", branch), where("updatedAt", ">", from(state.p))), (ch, cached) => {
+          const out = [], puts = [], before = state.p;
+          for (const c of ch) {
+            const id = c.doc.id;
+            // 自分の編集を送っている間、そのピンは updatedAt が未確定になり、いったんこの購読から外れる（removed が届く）。
+            // 消えたわけではないので何もしない。本当に消えたピンは「消した記録」の側で外す。
+            if (c.type === "removed") continue;
+            const { data, u } = split(c.doc), pending = c.doc.metadata.hasPendingWrites;
+            if (!pending && dead.has(id) && u <= dead.get(id)) continue;
+            if (!pending && !cached) {
+              if (known.get(id) !== u) { known.set(id, u); puts.push({ id, u, d: data }); }
+              if (u > state.p) state.p = u;
+            }
+            if (hidden.has(id)) { hidden.set(id, data); continue; }
+            if (view.has(id) && pinSame(view.get(id), data)) continue;
+            const type = view.has(id) ? "modified" : "added";
+            view.set(id, data); out.push({ type, id, data, pending });
+          }
+          if (puts.length || state.p !== before) save({ puts });
+          emit(out);
+          if (!cached && !okP) { okP = true; caughtUp(); }
+        }, () => rotate(followPins, "p"));
+      }
+      function drop(id, at, dels, out) {
+        dead.set(id, at); hidden.delete(id);
+        if (known.delete(id)) dels.push(id);
+        if (view.delete(id)) out.push({ type: "removed", id });
+      }
+      async function recheck(id, at) {
+        try {
+          if ((await getDocFromServer(doc(db, "pins", id))).exists() || stopped) return;
+          const dels = [], out = [];
+          drop(id, Math.max(at, known.get(id) || 0), dels, out);
+          save({ dels }); emit(out);
+        } catch (e) { /* 次に開いた時の件数の突き合わせで直る */ }
+      }
+      function followDeletes() {
+        if (unsubD) unsubD();
+        startedAt.d = state.d;
+        unsubD = follow(query(delsCol, where("branch", "==", branch), where("deletedAt", ">", from(state.d))), (ch, cached) => {
+          const out = [], dels = [], before = state.d;
+          for (const c of ch) {
+            const id = c.doc.id;
+            if (c.type === "removed" || cached || c.doc.metadata.hasPendingWrites) continue;   // サーバーで確定した記録だけを見る
+            const at = c.doc.data().deletedAt.toMillis();
+            if (at > state.d) state.d = at;
+            // 消した時刻より新しい更新がある＝同じIDで復元されたか、ほぼ同時に編集と削除が重なったか。サーバーに1件だけ聞いて決める
+            if ((known.get(id) || 0) > at) { recheck(id, at); continue; }
+            drop(id, at, dels, out);
+          }
+          if (dels.length || state.d !== before) save({ dels });
+          emit(out);
+          if (!cached && !okD) { okD = true; caughtUp(); }
+        }, () => rotate(followDeletes, "d"));
+      }
+      // 読み始めの位置を進めて購読をはり直す。直近10分だけで件数を超える時（まとめ出力など）に、はり直しが続かないようにする
+      function rotate(fn, key) {
+        if (state[key] - startedAt[key] < PSYNC_OVERLAP_MS) return;
+        setTimeout(() => { if (!stopped && (key === "p" ? unsubP : unsubD) && idb) fn(); }, 0);
+      }
+
+      let checked = false;
+      async function caughtUp() {
+        if (!okP || !okD) return;
+        synced();
+        if (checked) return;
+        checked = true;
+        // 件数の突き合わせ（1,000件につき1読み取り）。調査中は数字が動くので3回まで見る
+        for (let i = 0; i < 3; i++) {
+          let n;
+          try { n = (await getCountFromServer(allQ)).data().count; } catch (e) { return; }
+          if (stopped || !idb || n === known.size) return;
+          console.warn(`[ピン同期] 件数が合いません（サーバー ${n}／端末 ${known.size}）`);
+          await new Promise(r => setTimeout(r, 4000));
+          if (stopped) return;
+        }
+        console.warn("[ピン同期] 全件を取り直します");
+        okP = okD = false;
+        try { await full(); } catch (e) { failed(e); return; }
+        if (!stopped) { followPins(); followDeletes(); }
+      }
+
+      (async () => {
+        try {
+          idb = await psyncOpen(branch);
+          const { rows, state: s } = await psyncRead(idb);
+          if (s && s.p && s.d && Date.now() - s.fullAt < PSYNC_FULL_EVERY_MS) {
+            state = { ...s };
+            rows.forEach(r => { known.set(r.id, r.u); view.set(r.id, r.d); });
+          }
+        } catch (e) { console.warn("[ピン同期] 端末に保存できない環境です。全件の購読で動かします", e); idb = null; }
+        if (stopped) return;
+        if (!idb) { plain(); return; }
+        if (state) emit([...view].map(([id, data]) => ({ type: "added", id, data })));
+        else {
+          try { await full(); } catch (e) { failed(e); return; }
+          checked = true;                                   // 今取ったばかりなので突き合わせは要らない
+        }
+        if (stopped) return;
+        followPins(); followDeletes();
+      })();
+      return () => { stopped = true; if (pinHide === hide) pinHide = null; detach(); if (idb) { try { idb.close(); } catch (e) {} } };
+    }
+    // ── ここまで ピン同期
 
     // ===== OFFLINE SYNC =====
     // 送信の最中か。更新通知の再読み込みを止めるのに使う：送信済みでも localStorage のキューは
@@ -1732,6 +1997,8 @@
       } else {
         // ログアウト：購読解除＋マーカー消去（再ログイン時の多重購読・残像を防ぐ）
         if (pinsUnsub) { pinsUnsub(); pinsUnsub = null; }
+        psyncClear();   // 端末に保存したピンも消す
+        lastPinDocs = [];
         setPinLoading(null);   // 読み込み中の表示を残さない
         if (roundsUnsub) { roundsUnsub(); roundsUnsub = null; }
         if (zonesUnsub) { zonesUnsub(); zonesUnsub = null; }
@@ -2801,40 +3068,27 @@
       if (!map) return;
       if (pinsUnsub) pinsUnsub();   // 多重購読防止：既存リスナーを解除してから張り直す
       // 自店に絞る（全アカウント共通）。myBranchはloadMyBranchで確定済み。branch 空・欠落のピンは0件（2026-12-08 本番で確認）。
-      const src = query(collection(db, "pins"), where("branch", "==", myBranch));
+      // 端末に保存したピンをすぐ出し、変わった分だけを読む（startPinSync）。
       pinsFromServer = false;
       pinsErrored = false;
-      let gotFirst = false;
       setPinLoading(navigator.onLine ? "loading" : null);
-      // includeMetadataChanges：キャッシュ由来の結果の後に、中身が同じでも「サーバーから届いた」を受け取るため（0件の拠点でも消せる）。
-      // 中身が変わらない通知（docChanges 0件）は描き直さない。ただし読み込み中を消した回だけは通す（「非表示中」の判定のため）。
-      //   → ピン1本の保存：ローカル反映（added 1件）で1回描き直し、サーバー確定（metadata だけ）は return。従来と同じ1回。
-      pinsUnsub = onSnapshot(src, { includeMetadataChanges: true }, snap => {
-        let clearedNow = false;
-        if (!pinsFromServer) {
-          if (!snap.metadata.fromCache) { pinsFromServer = true; clearedNow = pinLoading; setPinLoading(null); }
-          else if (!navigator.onLine && pinLoading) { clearedNow = true; setPinLoading(null); }   // オフラインでキャッシュから返った＝待たせない
-        }
-        if (gotFirst && !clearedNow && snap.docChanges().length === 0) return;
-        // 自分が保存したピンの「サーバー時刻の確定」だけの通知は描き直さない（見た目は変わらない）。
-        const chg = snap.docChanges();
-        if (gotFirst && !clearedNow && chg.length <= 20 && chg.every(c => c.type === "modified"
-            && pinOnlyStamped(lastPinDocs.find(p => p.id === c.doc.id)?.data, c.doc.data()))) return;
-        gotFirst = true;
-        // 担当者カラー・表示名はログイン時に1回読み済み（ここでは読まない）。
-        lastPinDocs = snap.docs.map(d => ({ id:d.id, data:d.data() }));
-        // 変更分は一旦消すだけ。描き直しは最後の relayoutVisiblePins でまとめて行う
-        // （描画上限の判定を1回で済ませる。modified は消えているので新データで描き直される）。
-        snap.docChanges().forEach(change => {
-          removePinMarker(change.doc.id);
-        });
-        relayoutVisiblePins();
-        renderJumpList();     // 「続きへ」ドロップダウンを最新ピンで再構築
-
-      }, e => {
-        // オフライン/権限エラーは無視（再ログインで復帰）。購読は止まるので、読み込み中は消して online でも出し直さない。
-        pinsErrored = true;
-        clearPinLoadingAndRecheck();
+      pinsUnsub = startPinSync({
+        branch: myBranch,
+        onChange: (changes, view) => {
+          if (!navigator.onLine && pinLoading) setPinLoading(null);   // オフラインで端末の保存分から出した＝待たせない
+          lastPinDocs = [...view].map(([id, data]) => ({ id, data }));
+          // 変更分は一旦消すだけ。描き直しは最後の relayoutVisiblePins でまとめて行う
+          // （描画上限の判定を1回で済ませる。modified は消えているので新データで描き直される）。
+          changes.forEach(c => removePinMarker(c.id));
+          relayoutVisiblePins();
+          renderJumpList();     // 「続きへ」ドロップダウンを最新ピンで再構築
+        },
+        onSynced: () => { pinsFromServer = true; clearPinLoadingAndRecheck(); },
+        onError: () => {
+          // 権限エラー等。購読は止まるので、読み込み中は消して online でも出し直さない（再ログインで復帰）。
+          pinsErrored = true;
+          clearPinLoadingAndRecheck();
+        },
       });
     }
 

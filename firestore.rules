@@ -12,7 +12,9 @@ service cloud.firestore {
 
     match /pins/{pinId} {
       allow read: if isSignedIn();
+      // 端末は「updatedAt が進んだピン」だけを読む。updatedAt の無い書き込みはほかの端末に届かないので、作成・更新とも通さない。
       allow create: if isSignedIn()
+                    && request.resource.data.updatedAt == request.time
                     && request.resource.data.uid == request.auth.uid;
       // 「いつ・どこで・誰が打ったか」は作成時に1回だけ書ける。本人は後から変更・追加・削除できない。
       //   deviceLoc ＝打刻時の端末位置（現地で打ったかの記録）／createdAt ＝打刻時刻／uid ＝持ち主／lat・lng ＝ピンの位置
@@ -22,12 +24,16 @@ service cloud.firestore {
       //   ※本人判定を先に置く＝通常の編集保存で admins の読み取り(exists)を発生させない。
       //   ※作成時の値そのものは端末の自己申告。本人による削除→作り直しも止めない（「1件戻す」に削除が要るため）。
       allow update: if isSignedIn()
+                    && request.resource.data.updatedAt == request.time
                     && ((resource.data.uid == request.auth.uid
                          && !request.resource.data.diff(resource.data).affectedKeys()
                               .hasAny(['deviceLoc', 'createdAt', 'uid', 'lat', 'lng',
                                       'rewardExcluded', 'rewardExcludedReason', 'rewardExcludedBy', 'rewardExcludedAt']))
                         || isAdmin());
+      // 削除は「消した記録」（pin_deletes）と同じ書き込みのときだけ（記録が無いと、ほかの端末からピンが消えない）
       allow delete: if isSignedIn()
+                    && existsAfter(/databases/$(database)/documents/pin_deletes/$(pinId))
+                    && getAfter(/databases/$(database)/documents/pin_deletes/$(pinId)).data.deletedAt == request.time
                     && (resource.data.uid == request.auth.uid || isAdmin());
     }
 
