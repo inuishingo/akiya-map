@@ -1769,13 +1769,28 @@
     }
 
     // 調査済みマスを全件読み込み（リロード復元＆他調査員の済みマス共有）。
-    async function loadSurveyGrids() {
-      try {
-        const snap = await getDocs(collection(db, "survey_grids"));
-        surveyedCells = {};
-        snap.forEach(d => { surveyedCells[d.id] = d.data(); });
-        if (gridMode) redrawGrid();
-      } catch (e) { /* オフライン等は無視（再オンライン/再ログインで再取得） */ }
+    // 【読むのは ▦ を最初にONにした時の1回だけ】全拠点ぶん（2026-12-25 で25,801件）あり、
+    //   起動のたびに先読みすると Firestore の読み込み回数の約4割をこれだけで使っていた。
+    // 戻り値：true＝読み込み済み／false＝失敗。圏外の getDocs は例外にならず「空のキャッシュ」を返すことがあるので、
+    //   fromCache は失敗として扱う（空を「調査済みなし」と取り違えない）。
+    let gridsLoaded = false, gridsLoading = null;
+    function loadSurveyGrids() {
+      if (gridsLoaded) return Promise.resolve(true);
+      if (gridsLoading) return gridsLoading;          // 読み込み中に押し直しても二重に読まない
+      gridsLoading = (async () => {
+        try {
+          const snap = await getDocs(collection(db, "survey_grids"));
+          if (snap.metadata.fromCache) return false;
+          const cells = {};
+          snap.forEach(d => { cells[d.id] = d.data(); });
+          surveyedCells = cells;
+          gridsLoaded = true;
+          if (gridMode) redrawGrid();
+          return true;
+        } catch (e) { return false; }
+        finally { gridsLoading = null; }
+      })();
+      return gridsLoading;
     }
 
     // グリッドのウィジェットを全部捨てる。使うのは gridMode OFF と、
@@ -1888,6 +1903,8 @@
     // マスを調査済み/解除でトグル。doc ID = gridId で set/delete（重複しない）。
     async function toggleGridCell(lat, lng) {
       if (!currentUser) return;
+      // 読み込み前は「未記録」と見分けがつかず、記録済みのマスの記録日を上書きしてしまうので受け付けない。
+      if (!gridsLoaded) { loadGridsWithNotice(); return; }
       const cell = gridCellOf(lat, lng);
       if (gridToggleLock.has(cell.id)) return;        // 同一タップの二重処理防止
       gridToggleLock.add(cell.id);
@@ -1915,6 +1932,15 @@
       }
     }
 
+    // 調査済みマスを読み、始まりと結果をトーストで知らせる（最初のONと、読み込み前にマスをタップした時）。
+    async function loadGridsWithNotice() {
+      showToast("調査済みのマスを読み込み中…（終わると記録できます）", "warn");
+      const ok = await loadSurveyGrids();
+      if (!gridMode) return;   // 待っている間にOFFにした
+      if (ok) showToast("調査グリッド：ON（マスをタップで記録）", "warn");
+      else showToast("マスを読み込めませんでした。電波の良い所でマスをタップしてください", "error");
+    }
+
     // 記録モードのON/OFF。ボタン色＋上部バナーで状態を明示（ONのままピン追加できない事故を防ぐ）。
     window.toggleGridMode = () => {
       gridMode = !gridMode;
@@ -1923,7 +1949,8 @@
       if (btn) btn.classList.toggle("active", gridMode);
       if (banner) banner.style.display = gridMode ? "block" : "none";
       redrawGrid();
-      showToast(gridMode ? "調査グリッド：ON（マスをタップで記録）" : "調査グリッド：OFF（通常のピン追加に戻りました）",
+      if (gridMode && !gridsLoaded) loadGridsWithNotice();
+      else showToast(gridMode ? "調査グリッド：ON（マスをタップで記録）" : "調査グリッド：OFF（通常のピン追加に戻りました）",
                 gridMode ? "warn" : "ok");
       updateYoutoBanner(); // gridMode ON 中は用途地域バナーを出さない（二重防止）
     };
@@ -2089,7 +2116,6 @@
 
               listenPins();
               listenExcludeZones();   // 除外エリア（自店のみ）
-              loadSurveyGrids();   // 調査済みマスを先読み（gridMode ON時に即描画できるように）
             },
             function() {
               showMapLoading(false);

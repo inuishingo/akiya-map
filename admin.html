@@ -154,7 +154,7 @@
     const KOUZU_COLOR = "#06B6D4";  // 専用色。反社#1F2937 / NG#6B7280 / 要確認#EF4444 / staff色と重複なし
     let kouzuMode  = false;   // 地図クリックで公図マークを登録するモード（反社/NG登録と排他）
     // 表示は既定OFF。京都は数百件あり、起動時に全チップを描くと初期表示が重い（実機確認済み）。
-    // 購読(listenKouzuMarks)は従来どおり走らせる＝トグルONの瞬間に取得待ちを出さない。
+    // 購読(listenKouzuMarks)は最初にONにした時から（起動のたびに全件読むと Firestore の読み込み回数がかさむ。2026-12-25）。
     let kouzuOn    = false;   // 公図マークの表示ON/OFF（既定OFF・手動ON運用）
     let kouzuMarks = [];      // Firestoreミラー（自店分のみ）
     let kouzuWidgets = [];    // 地図ウィジェット。markers とは別配列＝ピン再描画で消えない
@@ -499,9 +499,11 @@
         await buildStaffNames();
         await buildStaffColors();
         listenPins();
-        listenSurveyGrids();   // 調査グリッドの進捗をリアルタイム購読（表示はトグルON時のみ）
+        // 調査グリッドと公図マークは、ボタンを最初にONにした時から購読する（読み込み回数の削減・2026-12-25）。
+        // ONのままログアウト→再ログインした時だけ、ここで張り直す。
+        if (gridMode) listenSurveyGrids();
+        if (kouzuOn) listenKouzuMarks();
         listenRounds();        // 周回マスタを購読（現在周回で色/薄色・周回フィルタ候補を判定）
-        listenKouzuMarks();    // 公図取得済みマーク（管理者専用）を購読
         listenExcludeZones();  // 除外エリア（自店のみ）を購読
       } else {
         document.getElementById("loginScreen").style.display = "flex";
@@ -511,6 +513,12 @@
         // 共有端末で担当が入れ替わったとき、前の人の操作が取消対象に残らないよう捨てる。
         gridUndoStack = [];
         setGridEditMode(false);
+        // グリッド・公図マーク：購読を外して中身も捨てる（次の人の拠点で読み直す）
+        if (gridsUnsub) { gridsUnsub(); gridsUnsub = null; }
+        gridsReady = false; surveyedCells = {};
+        if (gridMode) redrawGrid();
+        if (kouzuUnsub) { kouzuUnsub(); kouzuUnsub = null; }
+        kouzuMarks = []; renderKouzuMarks(); closeKouzuInfo();
         // 除外エリア：購読を外し、描画途中の形も捨てる（次に入る人に前の人の拠点のエリアを見せない）
         if (zonesUnsub) { zonesUnsub(); zonesUnsub = null; }
         zoneCancel();
@@ -566,11 +574,25 @@
     }
 
     // 調査済みマスをリアルタイム購読（現場の記録が即・管理画面に反映）。
+    // 【始めるのは ▦ を最初にONにした時】全拠点ぶん（2026-12-25 で25,801件）を読むので、起動時には始めない。
+    //   一度始めたらOFFにしても外さない（ONのたびに全件を読み直さないため）。
+    let gridsUnsub = null;
+    let gridsReady = false;   // サーバーから届いたか。届く前は「未記録」と見分けがつかないので編集を受け付けない
     function listenSurveyGrids() {
-      onSnapshot(collection(db, "survey_grids"), snap => {
+      if (gridsUnsub) return;
+      gridsUnsub = onSnapshot(collection(db, "survey_grids"), snap => {
         surveyedCells = {};
         snap.forEach(d => { surveyedCells[d.id] = d.data(); });
+        if (!gridsReady && !snap.metadata.fromCache) {
+          gridsReady = true;
+          if (gridMode) showToast("調査済みのマスを読み込みました");
+        }
         if (gridMode) redrawGrid();
+      }, err => {
+        // 購読は止まるので、次にONにした時に張り直せるよう戻す
+        console.warn("survey_grids 購読エラー", err);
+        gridsUnsub = null; gridsReady = false;
+        if (gridMode) showToast("調査済みのマスを読み込めませんでした。グリッドを押し直してください", "error");
       });
     }
 
@@ -703,6 +725,7 @@
     //   前日になる）も、ここで直すと index と挙動が割れるので別便で両ファイル同時に直す。
     async function toggleGridCell(lat, lng) {
       if (!gridEditMode) return;
+      if (!gridsReady) { showToast("調査済みのマスを読み込み中です。終わってから押してください", "warn"); return; }
       const cell = gridCellOf(lat, lng);
       if (gridToggleLock.has(cell.id)) return;        // 同一タップの二重処理防止（polygon+map の二重発火）
       gridToggleLock.add(cell.id);
@@ -856,6 +879,7 @@
         btn.classList.toggle("active", gridMode);
         btn.textContent = gridMode ? "▦ グリッドON" : "▦ グリッド";
       }
+      if (gridMode && !gridsReady) { showToast("調査済みのマスを読み込み中…", "warn"); listenSurveyGrids(); }
       // マスが見えないのに触れる状態を作らない：グリッドを消したら編集も必ず終わる。
       if (!gridMode && gridEditMode) setGridEditMode(false);
       redrawGrid();
@@ -1182,6 +1206,7 @@
     window.toggleKouzu    = () => {
       kouzuOn = !kouzuOn;
       const btn = document.getElementById("kouzuBtn"); if (btn) btn.classList.toggle("active", kouzuOn);
+      if (kouzuOn && !kouzuUnsub) { showToast("公図マークを読み込み中…", "warn"); listenKouzuMarks(); }
       if (!kouzuOn) closeKouzuInfo();
       renderKouzuMarks();
     };
@@ -2487,14 +2512,21 @@
 
     // rules 未deploy時は read が既定denyで例外になる。errorコールバックで握りつぶし、
     // pins/グリッド等の既存機能を巻き込んで壊さない（コード反映とrules反映は別便のため必須）。
+    // 始めるのは「公図」を最初にONにした時。一度始めたらOFFにしても外さない（グリッドと同じ）。
+    let kouzuUnsub = null;
     function listenKouzuMarks() {
-      onSnapshot(collection(db, "kouzu_marks"),
+      if (kouzuUnsub) return;
+      kouzuUnsub = onSnapshot(collection(db, "kouzu_marks"),
         snap => {
           kouzuMarks = snap.docs.map(d => ({ id: d.id, ...d.data() }))
             .filter(m => kouzuBranch(m) === myBranch);   // pins と同じ自店スコープ
           renderKouzuMarks();
         },
-        err => { console.warn("kouzu_marks 購読不可（rules未反映の可能性）", err); }
+        err => {
+          console.warn("kouzu_marks 購読不可（rules未反映の可能性）", err);
+          kouzuUnsub = null;   // 次にONにした時に張り直せるように
+          if (kouzuOn) showToast("公図マークを読み込めませんでした。公図を押し直してください", "error");
+        }
       );
     }
 
